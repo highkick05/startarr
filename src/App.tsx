@@ -6,7 +6,7 @@ import { Plus, X, Link2, Loader2, LayoutGrid, Search, Globe, Settings, Trash2, I
 import { ShortcutItem } from './types';
 import { AuthContext } from './Auth.tsx';
 import { StartarrLogo } from './components/StartarrLogo';
-import { getActualDomain, getDomainBrand } from './utils/domain';
+import { getActualDomain, getDomainBrand, getSubdomainAppSlug, isRegionalCountryDomain, isLocalOrSelfHostedHost } from './utils/domain';
 
 const TerminalWidget = React.lazy(() => import('./components/TerminalWidget').then(m => ({ default: m.TerminalWidget })));
 
@@ -90,17 +90,93 @@ export const isJunkWikiIcon = (url?: string): boolean => {
          l.includes('character') || l.includes('font') || l.includes('multilingual');
 };
 
-export const getIconQualityScore = (ico: string): number => {
+const SHORT_DOMAIN_BRAND_ALIASES: Record<string, string[]> = {
+  x: ['x', 'twitter'],
+  twitter: ['x', 'twitter'],
+  youtu: ['youtube'],
+  fb: ['facebook'],
+  ig: ['instagram'],
+  redd: ['reddit'],
+  gh: ['github'],
+  t: ['telegram']
+};
+
+export const extractRepoIconSlug = (ico?: string): string | null => {
+  if (!ico) return null;
+  const lower = ico.toLowerCase();
+  if (
+    lower.includes('homarr-labs/dashboard-icons/') ||
+    lower.includes('selfhst/icons/') ||
+    lower.includes('walkxcode/dashboard-icons/') ||
+    lower.includes('jsdelivr.net/npm/simple-icons')
+  ) {
+    const file = lower.split('/').pop() || '';
+    const slug = file.replace(/\.(svg|png|webp|jpg|jpeg)$/i, '');
+    return slug || null;
+  }
+  if (lower.includes('cdn.simpleicons.org/')) {
+    const after = lower.split('cdn.simpleicons.org/')[1] || '';
+    const slug = after.split('/')[0]?.split('?')[0] || '';
+    return slug || null;
+  }
+  return null;
+};
+
+export const doesRepoIconMatchUrl = (ico: string, url?: string): boolean => {
+  const repoSlug = extractRepoIconSlug(ico);
+  if (repoSlug === null) return true;
+  if (!url) return true;
+  if (isLocalOrSelfHostedHost(url)) return true;
+
+  const cleanRepo = repoSlug.replace(/[^a-z0-9]/g, '');
+  if (!cleanRepo) return false;
+
+  const brandSlug = getDomainBrand(url).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const subSlug = getSubdomainAppSlug(url).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  const allowed = new Set<string>();
+  if (brandSlug) {
+    allowed.add(brandSlug);
+    const aliases = SHORT_DOMAIN_BRAND_ALIASES[brandSlug];
+    if (aliases) aliases.forEach(a => allowed.add(a));
+  }
+  if (subSlug) {
+    allowed.add(subSlug);
+    const subAliases = SHORT_DOMAIN_BRAND_ALIASES[subSlug];
+    if (subAliases) subAliases.forEach(a => allowed.add(a));
+  }
+
+  return allowed.has(cleanRepo);
+};
+
+export const getIconQualityScore = (ico: string, url?: string): number => {
   if (!ico || isJunkWikiIcon(ico)) return 0;
-  if (ico.includes('homarr-labs/dashboard-icons')) return 100;
-  if (ico.includes('selfhst/icons')) return 95;
-  if (ico.includes('walkxcode/dashboard-icons')) return 90;
-  if (ico.includes('cdn.simpleicons.org') && !isMonochromeOrBlackIcon(ico)) return 85;
-  if ((ico.includes('logo') || ico.includes('apple-touch-icon') || ico.includes('brand') || ico.includes('twimg.com')) && !ico.toLowerCase().endsWith('.ico')) return 80;
-  if ((ico.includes('wikimedia.org') || ico.includes('wikipedia.org')) && !isJunkWikiIcon(ico)) return 75;
-  if (ico.includes('unavatar.io')) return 60;
-  if (ico.includes('icon.horse')) return 40;
-  if (ico.includes('gstatic.com/faviconV2')) return 30;
+  if (url && !doesRepoIconMatchUrl(ico, url)) return 0;
+
+  const lower = ico.toLowerCase();
+  const regional = url ? isRegionalCountryDomain(url) : false;
+  if (regional) {
+    if ((lower.includes('apple-touch-icon') || lower.includes('web-icon') || lower.includes('logo') || lower.includes('brand')) && !lower.endsWith('.ico')) return 100;
+    if (lower.includes('gstatic.com/faviconv2')) return 92;
+    if (lower.includes('unavatar.io')) return 88;
+    if (lower.includes('homarr-labs/dashboard-icons')) return 84;
+    if (lower.includes('selfhst/icons')) return 82;
+    if (lower.includes('walkxcode/dashboard-icons')) return 80;
+    if (lower.includes('cdn.simpleicons.org') && !isMonochromeOrBlackIcon(ico)) return 78;
+    if (lower.includes('icon.horse')) return 40;
+    if (isMonochromeOrBlackIcon(ico)) return 10;
+    return 50;
+  }
+
+  if (lower.includes('homarr-labs/dashboard-icons')) return 100;
+  if (lower.includes('selfhst/icons')) return 95;
+  if (lower.includes('walkxcode/dashboard-icons')) return 90;
+  if (lower.includes('cdn.simpleicons.org') && !isMonochromeOrBlackIcon(ico)) return 85;
+  if ((lower.includes('logo') || lower.includes('apple-touch-icon') || lower.includes('web-icon') || lower.includes('brand') || lower.includes('twimg.com')) && !lower.endsWith('.ico')) return 80;
+  if ((lower.includes('wikimedia.org') || lower.includes('wikipedia.org')) && !isJunkWikiIcon(ico)) return 75;
+  if (lower.includes('unavatar.io')) return 65;
+  if (lower.includes('gstatic.com/faviconv2')) return 55;
+  if (lower.includes('icon.horse')) return 40;
   if (isMonochromeOrBlackIcon(ico)) return 10;
   return 50;
 };
@@ -110,18 +186,51 @@ export const pickBestColouredIcon = (icons: string[], url?: string): string => {
     return url ? getFaviconUrl(url) : '/default-globe.svg';
   }
 
-  const valid = icons.filter(i => i && i !== '/default-globe.svg' && !i.includes('default-globe.svg') && !isJunkWikiIcon(i));
+  const valid = icons.filter(
+    i =>
+      i &&
+      i !== '/default-globe.svg' &&
+      !i.includes('default-globe.svg') &&
+      !isJunkWikiIcon(i) &&
+      doesRepoIconMatchUrl(i, url)
+  );
   const coloured = valid.filter(i => !isMonochromeOrBlackIcon(i));
+  const regional = url ? isRegionalCountryDomain(url) : false;
 
   // Special check: If this is an X / Twitter shortcut, prefer the official X icon over older birds if available
-  const isX = url && (url.includes('x.com') || url.includes('/x.com'));
+  const isX = url && (getActualDomain(url) === 'x.com' || getActualDomain(url) === 'twitter.com');
   if (isX) {
     const xIcon = coloured.find(i => i.includes('/x.') || i.endsWith('/x.svg') || i.endsWith('/x.png') || i.includes('simpleicons.org/x'));
     if (xIcon) return xIcon;
   }
 
   if (coloured.length > 0) {
-    // 1. Homarr Dashboard Icons (vector SVG first, then PNG)
+    // Regional country-code domains (.com.au, .co.uk, .co.nz, etc.): prioritize authentic site/domain logos over homelab catalogs
+    if (regional) {
+      const siteTouchOrVector = coloured.find(i => {
+        const il = i.toLowerCase();
+        return (
+          extractRepoIconSlug(i) === null &&
+          (il.includes('apple-touch-icon') || il.includes('web-icon') || (il.includes('logo') && il.split('?')[0].endsWith('.svg'))) &&
+          !il.endsWith('.ico')
+        );
+      });
+      if (siteTouchOrVector) return siteTouchOrVector;
+
+      const siteLogoRegional = coloured.find(i => {
+        const il = i.toLowerCase();
+        return extractRepoIconSlug(i) === null && (il.includes('logo') || il.includes('brand')) && !il.endsWith('.ico');
+      });
+      if (siteLogoRegional) return siteLogoRegional;
+
+      const gFaviconRegional = coloured.find(i => i.includes('gstatic.com/faviconV2'));
+      if (gFaviconRegional) return gFaviconRegional;
+
+      const unavatarRegional = coloured.find(i => i.includes('unavatar.io'));
+      if (unavatarRegional) return unavatarRegional;
+    }
+
+    // 1. Homarr Dashboard Icons (vector SVG first, then PNG) — exact brand/subdomain matches only
     const homarrSvg = coloured.find(i => i.includes('homarr-labs/dashboard-icons') && i.endsWith('.svg'));
     if (homarrSvg) return homarrSvg;
     const homarrPng = coloured.find(i => i.includes('homarr-labs/dashboard-icons') && i.endsWith('.png'));
@@ -144,13 +253,13 @@ export const pickBestColouredIcon = (icons: string[], url?: string): string => {
     if (simpleColoured) return simpleColoured;
 
     // 5. High-res site logo or apple touch icon directly from site
-    const siteLogo = coloured.find(i => 
-      (i.includes('logo') || i.includes('apple-touch-icon') || i.includes('brand') || i.includes('twimg.com')) && 
-      !i.toLowerCase().endsWith('.ico')
-    );
+    const siteLogo = coloured.find(i => {
+      const il = i.toLowerCase();
+      return (il.includes('logo') || il.includes('apple-touch-icon') || il.includes('web-icon') || il.includes('brand') || il.includes('twimg.com')) && !il.endsWith('.ico');
+    });
     if (siteLogo) return siteLogo;
 
-    // 6. Official Wikipedia / Wikimedia Commons Brand Logo (e.g. EZTV, The Pirate Bay) - strictly verified
+    // 6. Official Wikipedia / Wikimedia Commons Brand Logo - strictly verified
     const wikiLogo = coloured.find(i => 
       (i.includes('wikimedia.org') || i.includes('wikipedia.org')) && 
       !isJunkWikiIcon(i)
@@ -161,15 +270,15 @@ export const pickBestColouredIcon = (icons: string[], url?: string): string => {
     const unavatar = coloured.find(i => i.includes('unavatar.io'));
     if (unavatar) return unavatar;
 
-    // 8. icon.horse domain icon
-    const horse = coloured.find(i => i.includes('icon.horse'));
-    if (horse) return horse;
-
-    // 10. Authentic domain social favicon (128px) - last resort fallback
+    // 8. Authentic domain social favicon (128px) — preferred over icon.horse generated letter tiles
     const gFavicon = coloured.find(i => i.includes('gstatic.com/faviconV2'));
     if (gFavicon) return gFavicon;
 
-    // 11. First non-ico colored candidate
+    // 9. icon.horse domain icon
+    const horse = coloured.find(i => i.includes('icon.horse'));
+    if (horse) return horse;
+
+    // 10. First non-ico colored candidate
     const nonIco = coloured.find(i => !i.toLowerCase().endsWith('.ico'));
     if (nonIco) return nonIco;
 
@@ -692,7 +801,7 @@ export default function App() {
                 p?.type === 'app' && 
                 p?.url && 
                 p?.url.startsWith('http') &&
-                (!p.iconUrl || p.iconUrl.includes('gstatic.com/faviconV2') || p.iconUrl.includes('default-globe.svg') || isMonochromeOrBlackIcon(p.iconUrl) || isJunkWikiIcon(p.iconUrl)) &&
+                (!p.iconUrl || p.iconUrl.includes('default-globe.svg') || isMonochromeOrBlackIcon(p.iconUrl) || isJunkWikiIcon(p.iconUrl)) &&
                 (!scrapedCache[p.url] || (now - scrapedCache[p.url]) > SEVEN_DAYS)
               );
 
@@ -713,7 +822,7 @@ export default function App() {
                     .then(data => {
                       if (data && Array.isArray(data.icons) && data.icons.length > 0) {
                         const best = pickBestColouredIcon(data.icons, item.url);
-                        if (best && getIconQualityScore(best) > getIconQualityScore(item.iconUrl || '')) {
+                        if (best && getIconQualityScore(best, item.url) > getIconQualityScore(item.iconUrl || '', item.url)) {
                           updateShortcutDynamically(item.id, { iconUrl: best, isLoading: false });
                           return;
                         }
@@ -856,13 +965,18 @@ export default function App() {
     if (!targetUrl && !searchQuery) return;
     setContextMenu(prev => ({ ...prev, isScanning: true, hasScanned: true }));
     try {
-      const effectiveQuery = searchQuery.trim() || (targetUrl ? getDomainBrand(targetUrl) : '');
+      const hasTypedQuery = Boolean(searchQuery.trim());
+      const subSlug = targetUrl ? getSubdomainAppSlug(targetUrl) : '';
+      const effectiveQuery = searchQuery.trim() || subSlug || (targetUrl ? getDomainBrand(targetUrl) : '');
       if (effectiveQuery) {
-        fetch(`/api/search-icons?q=${encodeURIComponent(effectiveQuery)}`)
+        const searchEndpoint = hasTypedQuery
+          ? `/api/search-icons?q=${encodeURIComponent(effectiveQuery)}`
+          : `/api/search-icons?q=${encodeURIComponent(effectiveQuery)}&exact=1`;
+        fetch(searchEndpoint)
           .then(r => r.json())
           .then(data => {
             if (data && Array.isArray(data.icons) && data.icons.length > 0) {
-              if (searchQuery.trim()) {
+              if (hasTypedQuery) {
                 setSearchedIcons(prev => [...new Set([...prev, ...data.icons])]);
               } else {
                 setContextMenu(prev => ({
@@ -1610,8 +1724,11 @@ export default function App() {
 
             const cachedScraped = found.url ? (scannedUrlCacheRef.current.get(found.url) || []) : [];
             const brand = found.url ? getDomainBrand(found.url) : '';
+            const subSlug = found.url ? getSubdomainAppSlug(found.url) : '';
+            const isLocal = found.url ? isLocalOrSelfHostedHost(found.url) : false;
             const titleClean = (found.title || '').split(/[-|–|—|:•·]/)[0].trim();
-            const brandKey = (brand || titleClean || '').toLowerCase().trim();
+            const singleWordTitle = titleClean && !/\s/.test(titleClean) ? titleClean : '';
+            const brandKey = (subSlug || brand || (isLocal ? singleWordTitle : '') || '').toLowerCase().trim();
             const cachedBrandIcons = brandKey ? (verifiedBrandCacheRef.current.get(brandKey) || []) : [];
 
             setContextMenu({
@@ -1627,9 +1744,9 @@ export default function App() {
             setQuickIconSearch('');
             setSearchedIcons([]);
 
-            // Silent, instant local in-memory catalog check (no web scraping, no spinner) if not cached yet
+            // Silent, instant exact-only catalog check (never fuzzy prefix matches like pleroma/plesk/plex for 'ple')
             if (found.url && found.type !== 'container' && brandKey.length >= 2 && !verifiedBrandCacheRef.current.has(brandKey)) {
-              fetch(`/api/search-icons?q=${encodeURIComponent(brandKey)}`)
+              fetch(`/api/search-icons?q=${encodeURIComponent(brandKey)}&exact=1`)
                 .then(r => r.ok ? r.json() : null)
                 .then(data => {
                   const verified = (data && Array.isArray(data.icons)) ? data.icons.slice(0, 6) : [];

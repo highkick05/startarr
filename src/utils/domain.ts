@@ -76,3 +76,87 @@ export function getDomainBrand(urlOrHostname: string): string {
   }
   return parts[0] || '';
 }
+
+export const GENERIC_SUBDOMAINS = new Set([
+  'www', 'dev', 'stage', 'staging', 'test', 'testing', 'uat', 'qa', 'prod', 'production',
+  'beta', 'alpha', 'demo', 'sandbox', 'preview', 'app', 'apps', 'portal', 'my', 'ibs',
+  'care', 'auth', 'login', 'sso', 'id', 'account', 'accounts', 'api', 'admin', 'adm',
+  'web', 'shop', 'store', 'secure', 'online', 'cloud', 'mail', 'webmail', 'docs',
+  'help', 'support', 'status', 'cdn', 'static', 'assets', 'media', 'img', 'images',
+  'm', 'mobile', 'dashboard', 'console', 'manage', 'panel', 'client', 'clients', 'vpn', 'remote'
+]);
+
+const REGIONAL_COUNTRY_TLDS = new Set([
+  'au', 'uk', 'nz', 'za', 'jp', 'br', 'sg', 'in', 'mx', 'kr', 'tw', 'id',
+  'tr', 'ar', 'hk', 'my', 'ph', 'th', 'ca', 'de', 'fr', 'nl', 'es', 'se',
+  'no', 'dk', 'fi', 'pl', 'ch', 'at', 'be', 'ie', 'pt', 'cz', 'gr', 'hu',
+  'ro', 'il', 'ae', 'cl', 'pe', 'vn'
+]);
+
+/**
+ * Extracts a meaningful app slug from a subdomain (e.g. 'sonarr.mydomain.com' -> 'sonarr'),
+ * ignoring generic environment or portal subdomains like 'www', 'dev', 'stage', 'ibs', 'app'.
+ */
+export function getSubdomainAppSlug(urlOrHostname: string): string {
+  if (!urlOrHostname) return '';
+  try {
+    let host = urlOrHostname.trim();
+    if (host.includes('://')) {
+      host = new URL(host).hostname;
+    } else {
+      host = host.split('/')[0].split('?')[0].split('#')[0];
+    }
+    host = host.toLowerCase().replace(/:\d+$/, '').replace(/^\.+|\.+$/g, '');
+    const actualDomain = getActualDomain(host);
+    if (!actualDomain || host === actualDomain || host === `www.${actualDomain}`) {
+      return '';
+    }
+    if (!host.endsWith(`.${actualDomain}`)) return '';
+    const subPart = host.slice(0, -(actualDomain.length + 1));
+    const firstLabel = subPart.split('.')[0] || '';
+    if (!firstLabel || GENERIC_SUBDOMAINS.has(firstLabel)) {
+      return '';
+    }
+    return firstLabel;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Returns true if the URL/hostname belongs to a regional country-code TLD (e.g. .com.au, .co.uk, .co.nz, .ca, .de),
+ * excluding global tech ccTLDs (.io, .ai, .tv, .me, .co, .gg, .sh, .to, .fm, .ly, .is).
+ */
+export function isRegionalCountryDomain(urlOrHostname: string): boolean {
+  const actualDomain = getActualDomain(urlOrHostname);
+  if (!actualDomain || !actualDomain.includes('.')) return false;
+  const parts = actualDomain.split('.');
+  if (parts.length >= 2) {
+    const lastTwo = parts.slice(-2).join('.');
+    if (TWO_PART_TLDS.has(lastTwo)) return true;
+  }
+  const tld = parts[parts.length - 1];
+  return REGIONAL_COUNTRY_TLDS.has(tld);
+}
+
+/**
+ * Returns true if the URL points to localhost, an IP address, a LAN hostname (.local, .lan, .internal),
+ * or uses a custom self-hosted port (not 80/443).
+ */
+export function isLocalOrSelfHostedHost(urlOrHostname: string): boolean {
+  if (!urlOrHostname) return false;
+  try {
+    const withProto = urlOrHostname.includes('://') ? urlOrHostname : `http://${urlOrHostname}`;
+    const parsed = new URL(withProto);
+    const host = parsed.hostname.toLowerCase();
+    const port = parsed.port;
+    if (port && port !== '80' && port !== '443') return true;
+    if (host === 'localhost' || !host.includes('.')) return true;
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith('[')) return true;
+    if (/\.(local|lan|internal|home|arpa|homelab|localdomain|ts\.net)$/i.test(host)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+

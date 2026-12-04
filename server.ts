@@ -8,7 +8,7 @@ import { createServer as createViteServer } from "vite";
 import { WebSocketServer, WebSocket } from "ws";
 import { Client as SshClient } from "ssh2";
 import { getDb, createDatabaseSnapshot, listAvailableSnapshots } from "./src/db.ts";
-import { getActualDomain, getDomainBrand } from "./src/utils/domain.ts";
+import { getActualDomain, getDomainBrand, getSubdomainAppSlug, isRegionalCountryDomain, isLocalOrSelfHostedHost } from "./src/utils/domain.ts";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import cookieParser from "cookie-parser";
@@ -76,10 +76,6 @@ async function getWikimediaLogos(term: string): Promise<string[]> {
   if (!clean || clean.length < 3) return [];
 
   const queries = [clean];
-  const firstWord = clean.split(/\s+/)[0];
-  if (firstWord && firstWord.toLowerCase() !== clean.toLowerCase() && firstWord.length >= 3) {
-    queries.push(firstWord);
-  }
 
   const results: string[] = [];
   const junkWords = [
@@ -87,12 +83,12 @@ async function getWikimediaLogos(term: string): Promise<string[]> {
     'disambig', 'portal', 'wikidata', 'wikimedia', 'wiktionary', 'wikipedia',
     'wikiquote', 'wikisource', 'wikibooks', 'wikinews', 'wikiversity', 'wikivoyage',
     'stub', 'padlock', 'copyright', 'free-software-license', 'license', 'fools', 'screenshot',
-    'script', 'alphabet', 'character', 'font', 'multilingual'
+    'script', 'alphabet', 'character', 'font', 'multilingual', 'portrait', 'photo', 'building', 'map'
   ];
 
-  for (const q of queries.slice(0, 2)) {
+  for (const q of queries) {
     try {
-      // Check primary infobox pageimage ONLY for the topic (never query arbitrary generator images from templates/footer links)
+      // Check primary infobox pageimage ONLY for the exact topic and require logo/icon/vector naming
       const pageUrl = `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(q)}&prop=pageimages&pithumbsize=500&format=json`;
       const pageRes = await fetch(pageUrl, { 
         headers: { 'User-Agent': 'StartarrDashboard/1.0 (https://github.com/highkick05/startarr; contact@startarr.app)' }, 
@@ -105,7 +101,13 @@ async function getWikimediaLogos(term: string): Promise<string[]> {
           if (pid !== '-1' && pages[pid].thumbnail?.source) {
             const src = pages[pid].thumbnail.source;
             const lowerSrc = src.toLowerCase();
-            if (!junkWords.some(j => lowerSrc.includes(j)) && !results.includes(src)) {
+            const looksLikeLogo =
+              lowerSrc.includes('logo') ||
+              lowerSrc.includes('.svg') ||
+              lowerSrc.includes('icon') ||
+              lowerSrc.includes('wordmark') ||
+              lowerSrc.includes('emblem');
+            if (looksLikeLogo && !junkWords.some(j => lowerSrc.includes(j)) && !results.includes(src)) {
               results.push(src);
             }
           }
@@ -116,20 +118,14 @@ async function getWikimediaLogos(term: string): Promise<string[]> {
   return results;
 }
 
-async function getVerifiedWalkxcode(title: string) {
-  if (!title || !title.trim()) return [];
-  const rawWords = title.split(/[\s\|()]+/).filter(w => w.length >= 3 || w.toLowerCase() === 'x');
-  const words = [title.trim(), ...rawWords];
-  
-  // Build a list of potential sanitizations
+async function getVerifiedWalkxcode(slug: string) {
+  if (!slug || !slug.trim()) return [];
+  const trimmed = slug.trim();
   const candidates = new Set<string>();
-  
-  for (const word of words) {
-    const dashed = word.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
-    const squished = word.toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (dashed && (dashed.length >= 3 || dashed === 'x')) candidates.add(dashed);
-    if (squished && (squished.length >= 3 || squished === 'x')) candidates.add(squished);
-  }
+  const dashed = trimmed.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
+  const squished = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (dashed && (dashed.length >= 2 || dashed === 'x')) candidates.add(dashed);
+  if (squished && (squished.length >= 2 || squished === 'x')) candidates.add(squished);
 
   // 1. Instant check against local dashboard-icons catalog
   for (const sanitized of candidates) {
@@ -141,7 +137,7 @@ async function getVerifiedWalkxcode(title: string) {
     }
   }
 
-  // 2. Network HEAD check
+  // 2. Network HEAD check for exact slug only
   for (const sanitized of candidates) {
     try {
       const svgUrl = `https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/svg/${sanitized}.svg`;
@@ -160,9 +156,10 @@ async function getVerifiedWalkxcode(title: string) {
   return [];
 }
 
-function searchVerifiedIcons(query: string, limit = 40): string[] {
+function searchVerifiedIcons(query: string, limit = 40, exactOnly = false): string[] {
   if (!query || !query.trim()) return [];
   const q = query.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+  const qClean = q.replace(/[^a-z0-9]/g, '');
   if (!q) return [];
   
   const results: string[] = [];
@@ -229,18 +226,28 @@ function searchVerifiedIcons(query: string, limit = 40): string[] {
     }
   };
 
-  // Tier 1: Exact matches (e.g. q === '1337x' or 'eztv')
+  // Tier 1: Exact matches (e.g. q === '1337x', 'espn', or normalized exact slug)
+  const isExactMatch = (item: string) => {
+    const lower = item.toLowerCase();
+    if (lower === q) return true;
+    if (qClean.length >= 2 && lower.replace(/[^a-z0-9]/g, '') === qClean) return true;
+    return false;
+  };
   for (const item of homarrIconsList) {
-    if (item.toLowerCase() === q) addHomarr(item);
+    if (isExactMatch(item)) addHomarr(item);
   }
   for (const item of selfhstIconsList) {
-    if (item.toLowerCase() === q) addSelfhst(item);
+    if (isExactMatch(item)) addSelfhst(item);
   }
   for (const item of dashIconsList) {
-    if (item.toLowerCase() === q) addDash(item);
+    if (isExactMatch(item)) addDash(item);
   }
   for (const item of simpleIconsList) {
-    if (item.toLowerCase() === q) addSimple(item);
+    if (isExactMatch(item)) addSimple(item);
+  }
+
+  if (exactOnly) {
+    return [...results, ...monoResults].slice(0, limit);
   }
 
   // Tier 2: Slug starts with query as prefix (e.g. 'nba-' or 'nba_')
@@ -336,15 +343,6 @@ function searchVerifiedIcons(query: string, limit = 40): string[] {
         addSimple(item);
         if (results.length >= limit) break;
       }
-    }
-  }
-
-  // Tier 6: High-res domain favicon candidate (e.g. nba -> nba.com 128px official logo)
-  if (q.length >= 2 && results.length < limit) {
-    const domainFavicon = `https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${q}.com&size=128`;
-    if (!seen.has(domainFavicon)) {
-      seen.add(domainFavicon);
-      results.push(domainFavicon);
     }
   }
 
@@ -739,32 +737,40 @@ function extractIconsFromHtml(html: string, baseUrl: URL, query = ''): string[] 
     if (match[1] && !match[1].includes('&#')) icons.add(match[1]);
   }
 
-  // 3. Search site's HTML for logo/brand images and query matches
+  // 3. Search site's HTML strictly for logo/brand images (never unanchored query substrings like "ple" inside "apple")
+  const escapedQuery = query && query.trim().length >= 3
+    ? query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    : '';
+  const wordQueryRegex = escapedQuery ? new RegExp(`\\b${escapedQuery}\\b`, 'i') : null;
+
   const imgRegex = /<img\s+[^>]*?src=["']([^"'>\s]+)["'][^>]*>/gi;
   while ((match = imgRegex.exec(html)) !== null) {
     const fullTag = match[0];
     const src = match[1];
     if (!src || src.startsWith('data:') || src.includes('&#')) continue;
-    const matchesSearch = query && query.trim() && new RegExp(query.trim(), 'i').test(fullTag);
-    const isLogoOrBrand = /logo|brand|icon|symbol|header-img|navbar-brand|site-logo/i.test(fullTag);
-    if (isLogoOrBrand || matchesSearch) {
+    const isLogoOrBrand = /logo|brand|site-icon|header-img|navbar-brand|custom-logo/i.test(fullTag);
+    const isPromoOrProduct = /product|banner|carousel|slider|hero|promo|thumb|gallery|avatar/i.test(fullTag);
+    if (isLogoOrBrand && !isPromoOrProduct) {
+      icons.add(src);
+    } else if (wordQueryRegex && wordQueryRegex.test(fullTag) && /header|nav|logo|icon/i.test(fullTag) && !isPromoOrProduct) {
       icons.add(src);
     }
   }
 
-  // 4. Also check source tags inside picture or svg elements
+  // 4. Also check source tags inside picture elements for site logos
   const sourceRegex = /<source\s+[^>]*?srcset=["']([^"'>]+)["'][^>]*>/gi;
   while ((match = sourceRegex.exec(html)) !== null) {
     const rawSrc = match[1].split(',')[0].trim().split(' ')[0];
-    if (rawSrc && !rawSrc.includes('&#') && (/logo|brand|icon|symbol/i.test(match[0]) || (query && new RegExp(query.trim(), 'i').test(match[0])))) {
+    if (rawSrc && !rawSrc.includes('&#') && /logo|brand|site-icon|navbar-brand/i.test(match[0]) && !/product|banner|carousel|slider|hero/i.test(match[0])) {
       icons.add(rawSrc);
     }
   }
 
-  // Resolve relative paths to absolute URLs with strict validation
-  return Array.from(icons).map(icon => {
+  // Resolve relative paths to absolute URLs (decoding &amp;) with strict validation
+  const resolved = Array.from(icons).map(rawIcon => {
     try {
-      if (!icon || typeof icon !== 'string' || icon.length > 500) return null;
+      if (!rawIcon || typeof rawIcon !== 'string' || rawIcon.length > 500) return null;
+      const icon = rawIcon.replace(/&amp;/gi, '&').trim();
       if (icon.includes(' ') || icon.includes('&#') || icon.includes('<') || icon.includes('>')) return null;
       const u = new URL(icon, baseUrl);
       if (!['http:', 'https:'].includes(u.protocol)) return null;
@@ -777,6 +783,27 @@ function extractIconsFromHtml(html: string, baseUrl: URL, query = ''): string[] 
     const l = icon.toLowerCase();
     if (l.endsWith('.ico') || l.includes('.ico?') || l.includes('favicon.ico')) return false;
     if (l.includes('feed-icon') || l.includes('rss-icon') || l.includes('14x14') || l.includes('spacer') || l.includes('pixel')) return false;
+    return true;
+  });
+
+  // Drop tiny 16px/32px query-resized variants when a larger version of the exact same origin+pathname exists
+  const basePathsWithHiRes = new Set<string>();
+  for (const urlStr of resolved) {
+    if (!/[?&](?:w|width|s|size)=(?:16|24|32)\b/i.test(urlStr)) {
+      try {
+        const u = new URL(urlStr);
+        basePathsWithHiRes.add(`${u.origin}${u.pathname}`);
+      } catch {}
+    }
+  }
+
+  return [...new Set(resolved)].filter(urlStr => {
+    if (/[?&](?:w|width|s|size)=(?:16|24|32)\b/i.test(urlStr)) {
+      try {
+        const u = new URL(urlStr);
+        if (basePathsWithHiRes.has(`${u.origin}${u.pathname}`)) return false;
+      } catch {}
+    }
     return true;
   });
 }
@@ -902,89 +929,101 @@ app.post("/api/scrape-metadata", async (req: any, res) => {
     ));
   }
 
-  // 3. Clean candidate slugs for repository search (Homarr, Selfh.st, Walkxcode, SimpleIcons, DashboardIcons)
+  // 3. Exact-only candidate slugs for repository lookup (never fuzzy prefix, never split title words)
   const finalTitle = getBetterTitle(pageTitle || '', baseUrl.href);
   const cleanBrand = (finalTitle || '').split(/[-|–|—|:•·]/)[0].trim();
-  const searchSlug = query ? query.toLowerCase().replace(/[^a-z0-9]/g, '') : '';
-  const titleSlug = finalTitle ? finalTitle.toLowerCase().replace(/[^a-z0-9]/g, '') : '';
-  const cleanBrandSlug = cleanBrand ? cleanBrand.toLowerCase().replace(/[^a-z0-9]/g, '') : '';
+  const cleanBrandWords = cleanBrand.split(/\s+/).filter(Boolean);
+  const genericTitleBrands = new Set([
+    'home', 'welcome', 'login', 'sign', 'signin', 'dashboard', 'portal',
+    'official', 'website', 'index', 'error', 'loading', 'justamoment'
+  ]);
+  const cleanBrandSlug =
+    cleanBrandWords.length >= 1 && cleanBrandWords.length <= 2
+      ? cleanBrand.toLowerCase().replace(/[^a-z0-9]/g, '')
+      : '';
+  const safeCleanBrandSlug = genericTitleBrands.has(cleanBrandSlug) ? '' : cleanBrandSlug;
+
   const brandSlug = actualBrand ? actualBrand.toLowerCase().replace(/[^a-z0-9]/g, '') : '';
-  const domainPart = baseUrl.hostname.replace(/^www\./, '').split('.')[0];
-  const domainSlug = domainPart ? domainPart.toLowerCase().replace(/[^a-z0-9]/g, '') : '';
+  const subAppSlug = getSubdomainAppSlug(baseUrl.href).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const isLocalHost = isLocalOrSelfHostedHost(targetUrl);
+  const isRegionalDomain = isRegionalCountryDomain(targetUrl);
+  const searchSlug = query ? query.trim().toLowerCase().replace(/[^a-z0-9]/g, '') : '';
 
-  // Extract individual words from title and brand (e.g. "EZTV - TV Torrents" -> "eztv", "torrents")
-  const titleWords = (finalTitle || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 3 && !['official', 'home', 'website', 'online', 'download', 'series', 'torrent', 'torrents'].includes(w));
-  const strippedBrand = brandSlug.replace(/(x|to|app|tv|online|re|io|ws|is)$/, '');
+  const isXOrTwitter =
+    actualDomain === 'x.com' ||
+    actualDomain === 'twitter.com' ||
+    baseUrl.hostname === 'x.com' ||
+    baseUrl.hostname === 'www.x.com' ||
+    baseUrl.hostname === 'twitter.com' ||
+    baseUrl.hostname === 'www.twitter.com';
 
-  const isXOrTwitter = actualDomain === 'x.com' || actualDomain === 'twitter.com' || baseUrl.hostname.includes('x.com') || baseUrl.hostname.includes('twitter.com') || searchSlug === 'x' || searchSlug === 'twitter';
-
+  // Only include searchSlug / safeCleanBrandSlug on regional domains if they match the domain brand or on local/self-hosted hosts
   const candidateSlugs = [...new Set([
     ...(isXOrTwitter ? ['x', 'twitter'] : []),
-    cleanBrandSlug,
-    strippedBrand, 
-    brandSlug, 
-    searchSlug, 
-    titleSlug, 
-    domainSlug, 
-    ...titleWords
-  ].filter(s => s && (s.length >= 3 || (s === 'x' && (dashIconsSet.has('x') || simpleIconsSet.has('x'))))))];
+    subAppSlug,
+    brandSlug,
+    ...(!isRegionalDomain || isLocalHost ? [safeCleanBrandSlug] : []),
+    ...(isLocalHost ? [searchSlug] : [])
+  ].filter(s => s && (s.length >= 2 || (s === 'x' && (dashIconsSet.has('x') || simpleIconsSet.has('x'))))))];
 
+  const repoIcons: string[] = [];
   for (const slug of candidateSlugs) {
-    const validWalkx = await getVerifiedWalkxcode(slug);
-    if (validWalkx.length > 0) {
-      hdIcons.unshift(...validWalkx);
-    }
     if (homarrIconsSet.has(slug)) {
-      hdIcons.push(`https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/${slug}.svg`);
-      hdIcons.push(`https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/${slug}.png`);
+      repoIcons.push(`https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/${slug}.svg`);
+      repoIcons.push(`https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/${slug}.png`);
     }
     if (selfhstIconsSet.has(slug)) {
-      hdIcons.push(`https://cdn.jsdelivr.net/gh/selfhst/icons/svg/${slug}.svg`);
-      hdIcons.push(`https://cdn.jsdelivr.net/gh/selfhst/icons/png/${slug}.png`);
+      repoIcons.push(`https://cdn.jsdelivr.net/gh/selfhst/icons/svg/${slug}.svg`);
+      repoIcons.push(`https://cdn.jsdelivr.net/gh/selfhst/icons/png/${slug}.png`);
+    }
+    const validWalkx = await getVerifiedWalkxcode(slug);
+    if (validWalkx.length > 0) {
+      repoIcons.push(...validWalkx);
     }
     if (simpleIconsSet.has(slug)) {
-      // 1. Official Brand Color vector (priority HQ colored)
-      hdIcons.push(`https://cdn.simpleicons.org/${slug}`);
-      // 2. Custom white and black variants available for user choice in gallery/search
-      hdIcons.push(`https://cdn.simpleicons.org/${slug}/white`);
-      hdIcons.push(`https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/${slug}.svg`);
+      repoIcons.push(`https://cdn.simpleicons.org/${slug}`);
+      repoIcons.push(`https://cdn.simpleicons.org/${slug}/white`);
+      repoIcons.push(`https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/${slug}.svg`);
     }
     if (dashIconsSet.has(slug)) {
-      hdIcons.push(`https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/svg/${slug}.svg`);
-      hdIcons.push(`https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/${slug}.png`);
+      repoIcons.push(`https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/svg/${slug}.svg`);
+      repoIcons.push(`https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/${slug}.png`);
     }
   }
 
-  // 4. Query Wikipedia / Wikimedia Commons for official brand / site logos (300px - 500px HQ)
-  const wikiQueries = [
-    cleanBrand,
-    strippedBrand,
-    actualBrand,
-    query,
-    ...titleWords.slice(0, 2)
-  ].filter(w => w && w.length >= 3 && !['official', 'home', 'website', 'online', 'download', 'series', 'torrent', 'torrents'].includes(w.toLowerCase()));
-  const uniqueWikiQueries = [...new Set(wikiQueries)];
-
-  for (const wq of uniqueWikiQueries.slice(0, 3)) {
-    const wikiLogos = await getWikimediaLogos(wq);
-    if (wikiLogos.length > 0) {
-      hdIcons.push(...wikiLogos);
-    }
-  }
-
-  // Automatically search verified icon catalogs for query, clean brand, and stripped brand
-  const autoSearchTerms = [query, cleanBrand, strippedBrand].filter(t => t && t.trim().length >= 3) as string[];
-  for (const ast of [...new Set(autoSearchTerms)].slice(0, 2)) {
-    const verifiedMatches = searchVerifiedIcons(ast.trim(), 15);
-    hdIcons.unshift(...verifiedMatches);
-  }
-
-  // Also include domain services (Unavatar, Google Favicon V2 and icon.horse) for actual domain
+  // 4. Verify domain icon services (Unavatar, Google 128px Favicon V2, icon.horse) for actual domain
   if (actualDomain) {
-    hdIcons.push(`https://unavatar.io/${actualDomain}?fallback=false`);
+    const unavatarUrl = `https://unavatar.io/${actualDomain}?fallback=false`;
+    try {
+      const uRes = await fetch(unavatarUrl, { method: 'GET', signal: AbortSignal.timeout(1500) });
+      const cType = uRes.headers.get('content-type') || '';
+      if (uRes.ok && cType.startsWith('image/')) {
+        hdIcons.push(unavatarUrl);
+      }
+    } catch {}
+
     hdIcons.push(`https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${actualDomain}&size=128`);
     hdIcons.push(`https://icon.horse/icon/${actualDomain}`);
   }
+
+  // 5. Query Wikipedia / Wikimedia Commons ONLY when non-regional and no verified repo or site logos were found yet
+  if (!isRegionalDomain && repoIcons.length === 0 && hdIcons.length <= 2) {
+    const wikiQueries = [cleanBrand, actualBrand].filter(
+      w => w && w.trim().length >= 4 && !genericTitleBrands.has(w.toLowerCase().replace(/[^a-z0-9]/g, ''))
+    );
+    for (const wq of [...new Set(wikiQueries)].slice(0, 2)) {
+      const wikiLogos = await getWikimediaLogos(wq);
+      if (wikiLogos.length > 0) {
+        hdIcons.push(...wikiLogos);
+      }
+    }
+  }
+
+  // For regional country-code domains (e.g. .com.au, .co.uk, .co.nz), authentic site/domain icons ALWAYS lead;
+  // for global/self-hosted apps, exact-matched verified catalog icons lead.
+  const orderedCandidates = isRegionalDomain
+    ? [...hdIcons, ...repoIcons]
+    : [...repoIcons, ...hdIcons];
 
   const isMonochrome = (url: string) => {
     const lower = url.toLowerCase();
@@ -996,7 +1035,7 @@ app.post("/api/scrape-metadata", async (req: any, res) => {
            lower.includes('/black');
   };
 
-  const rawIcons = [...new Set(hdIcons)].filter(ico => 
+  const rawIcons = [...new Set(orderedCandidates)].filter(ico => 
     ico && 
     ico !== '/default-globe.svg' &&
     !ico.includes('default-globe.svg') &&
@@ -1021,7 +1060,8 @@ app.post("/api/scrape-metadata", async (req: any, res) => {
 // Real-time verified icon catalog search endpoint
 app.get("/api/search-icons", (req: any, res) => {
   const query = (req.query.q || "").toString();
-  const icons = searchVerifiedIcons(query, 50);
+  const exactOnly = req.query.exact === '1' || req.query.exact === 'true';
+  const icons = searchVerifiedIcons(query, 50, exactOnly);
   res.json({ icons });
 });
 
