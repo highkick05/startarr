@@ -253,12 +253,298 @@ export default function App() {
     } catch (e) {}
   };
 
+  const gridContainerRef = useRef<HTMLDivElement>(null);
+
+  const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const saveGridStateRef = useRef<() => void>(() => {});
+  const debouncedSaveGridState = (delay = 200) => {
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    saveTimeoutRef.current = setTimeout(() => {
+      saveGridStateRef.current();
+    }, delay);
+  };
+
+  const gridInstance = useRef<GridStack | null>(null);
+  const itemRegistry = useRef<Map<string, ShortcutItem>>(new Map());
+  const isDraggingRef = useRef<boolean>(false);
+  const deletedIdsRef = useRef<Set<string>>(new Set());
+  const pendingRemovedIdsRef = useRef<Set<string>>(new Set());
+  const lastDragPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const syncGridFromShortcutsRef = useRef<(list: ShortcutItem[]) => void>(() => {});
+
+  const [layoutSize, setLayoutSize] = useState<LayoutSize>(() => {
+    try {
+      const saved = localStorage.getItem('layoutSize');
+      if (saved === 'small' || saved === 'medium' || saved === 'large') {
+        return saved;
+      }
+    } catch (e) {}
+    return 'medium';
+  });
+
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const saveStatusTimeoutRef = useRef<any>(null);
+  const [backupRestoring, setBackupRestoring] = useState(false);
+  const [backupMessage, setBackupMessage] = useState<string | null>(null);
+
+  const pendingSettingsRef = useRef<Record<string, any>>({});
+  const isSavingSettingsRef = useRef<boolean>(false);
+
+  const saveSettingsToDb = async (partialSettings: Record<string, any>, retries = 3): Promise<boolean> => {
+    pendingSettingsRef.current = { ...pendingSettingsRef.current, ...partialSettings };
+    if (isSavingSettingsRef.current) {
+      return true;
+    }
+
+    isSavingSettingsRef.current = true;
+    setSaveStatus('saving');
+    let overallOk = true;
+
+    try {
+      while (Object.keys(pendingSettingsRef.current).length > 0) {
+        const payload = { ...pendingSettingsRef.current };
+        pendingSettingsRef.current = {};
+
+        let sent = false;
+        for (let attempt = 1; attempt <= retries; attempt++) {
+          try {
+            const res = await apiFetch('/api/settings', {
+              method: 'PUT',
+              keepalive: true,
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (res.ok) {
+              sent = true;
+              break;
+            }
+          } catch (e) {
+            console.warn(`[Settings] Save attempt ${attempt} failed:`, e);
+            if (attempt < retries) {
+              await new Promise(r => setTimeout(r, attempt * 250));
+            }
+          }
+        }
+
+        if (!sent) {
+          overallOk = false;
+          // Re-queue unsent fields beneath any newer updates that arrived while in-flight
+          pendingSettingsRef.current = { ...payload, ...pendingSettingsRef.current };
+          break;
+        }
+      }
+    } finally {
+      isSavingSettingsRef.current = false;
+    }
+
+    if (overallOk) {
+      setSaveStatus('saved');
+      if (saveStatusTimeoutRef.current) clearTimeout(saveStatusTimeoutRef.current);
+      saveStatusTimeoutRef.current = setTimeout(() => setSaveStatus('idle'), 2500);
+      return true;
+    } else {
+      setSaveStatus('error');
+      return false;
+    }
+  };
+
+  const [shortcuts, setShortcuts] = useState<ShortcutItem[]>(() => {
+    const saved = localStorage.getItem('shortcuts');
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved);
+        if (parsed && Array.isArray(parsed) && parsed.length > 0) {
+          const sanitized: any[] = [];
+          parsed.forEach((p: any) => {
+            if (!p) return;
+            if (p.type === 'container' && p.children && Array.isArray(p.children)) {
+              const validChildren: any[] = [];
+              p.children.forEach((c: any) => {
+                if (c && (c.type === 'container' || c.type === 'widget' || c.widgetType === 'terminal' || c.type === 'category')) {
+                  sanitized.push(c);
+                } else if (c) {
+                  validChildren.push({
+                    ...c,
+                    w: 1,
+                    h: (!c.h || c.h < 8) ? 8 : c.h
+                  });
+                }
+              });
+              sanitized.push({ ...p, children: validChildren });
+            } else {
+              sanitized.push(p);
+            }
+          });
+          return sanitized.filter((p: any) => !!p).map((p: any) => ({
+            ...p,
+            w: p?.type === 'app' ? 1 : p?.w,
+            h: (p.type === 'app' && (!p.h || p.h < 8)) ? 8 : (p.type === 'category' && (!p.h || p.h < 4) ? 4 : (p.type === 'container' && (!p.h || p.h < 8) ? (p.h ? p.h * 8 : 12) : ((p.type === 'widget' || p.widgetType === 'terminal') && (!p.h || p.h < 12) ? 24 : p.h)))
+          }));
+        }
+      } catch (e) {
+        console.error('Failed to parse shortcuts', e);
+      }
+    }
+    return [
+      { id: '1', title: 'Google', url: 'https://google.com', x: 0, y: 0, w: 1, h: 8, type: 'app' },
+      { id: '2', title: 'GitHub', url: 'https://github.com', x: 1, y: 0, w: 1, h: 8, type: 'app' },
+      { id: '3', title: 'YouTube', url: 'https://youtube.com', x: 2, y: 0, w: 1, h: 8, type: 'app' }
+    ];
+  });
+
+  const shortcutsRef = useRef<ShortcutItem[]>(shortcuts);
+  useEffect(() => {
+    shortcutsRef.current = shortcuts;
+  }, [shortcuts]);
+
+  const updateShortcutDynamically = (id: string, updates: Partial<ShortcutItem>) => {
+    const strId = String(id);
+
+    // 1. Update the registry immediately so saveGridState always reads latest metadata
+    const existing = itemRegistry.current.get(strId);
+    if (existing) {
+      itemRegistry.current.set(strId, { ...existing, ...updates });
+    }
+
+    // 2. Update React state cleanly without destroying or remounting GridStack
+    const persistentKeys = Object.keys(updates).filter(k => k !== 'isLoading');
+    setShortcuts(prev => {
+      const updateDeep = (list: ShortcutItem[]): ShortcutItem[] => {
+        return list.map(item => {
+          if (String(item.id) === strId) {
+            const merged = { ...item, ...updates };
+            itemRegistry.current.set(strId, merged);
+            return merged;
+          }
+          if (item.children) {
+            return { ...item, children: updateDeep(item.children) };
+          }
+          return item;
+        });
+      };
+      const updated = updateDeep(prev);
+      shortcutsRef.current = updated;
+
+      if (persistentKeys.length > 0) {
+        if (gridInstance.current && allowSave.current) {
+          // Persist via saveGridState so live drag/container positions are always authoritative
+          debouncedSaveGridState(100);
+        } else {
+          const cleanForStorage = (list: ShortcutItem[]): ShortcutItem[] => {
+            return list.map(item => {
+              const { isLoading, ...rest } = item;
+              if (rest.children) {
+                return { ...rest, children: cleanForStorage(rest.children) };
+              }
+              return rest as ShortcutItem;
+            });
+          };
+          const cleanUpdated = cleanForStorage(updated);
+          try {
+            localStorage.setItem('shortcuts', JSON.stringify(cleanUpdated));
+          } catch (e) {}
+          if (allowSave.current) {
+            saveSettingsToDb({ shortcuts_json: JSON.stringify(cleanUpdated) });
+          }
+        }
+      }
+      return updated;
+    });
+
+    // 3. Update the DOM element directly in-place
+    const el = document.querySelector(`[gs-id="${strId}"]`);
+    if (el) {
+       const item = { ...(itemRegistry.current.get(strId) || existing), ...updates } as ShortcutItem;
+       const titleEl = el.querySelector('span.font-medium');
+       if (titleEl && updates.title !== undefined) {
+         titleEl.textContent = updates.title || 'Unknown';
+       }
+       const imgWrapperEl = el.querySelector('.flex-1 > div');
+       const imgEl = el.querySelector('img');
+       if (imgEl && imgWrapperEl) {
+          const defaultIcon = '/default-globe.svg';
+          const domain = (() => { try { return new URL(item.url).hostname; } catch { return ''; } })();
+          const actualDomain = (() => { try { return getActualDomain(item.url); } catch { return ''; } })();
+          const primaryIcon = item.iconUrl || (actualDomain ? `https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${actualDomain}&size=128` : (domain ? `https://icon.horse/icon/${domain}` : defaultIcon));
+          
+          if (updates.iconUrl !== undefined || updates.url !== undefined || updates.title !== undefined) {
+             imgEl.src = item.iconUrl || primaryIcon;
+             imgEl.setAttribute('onload', `if(this.naturalWidth > 0 && this.naturalWidth <= 1 && this.naturalHeight <= 1) { this.onerror=null; this.src='${defaultIcon}'; }`);
+             imgEl.setAttribute('onerror', `this.onerror=null; this.src='${defaultIcon}';`);
+             imgEl.dataset.fallback = '0';
+          }
+          if (updates.invertIcon !== undefined) {
+            imgEl.style.filter = item.invertIcon ? 'invert(1)' : 'none';
+          }
+          if (updates.iconBackground !== undefined) {
+            const wrapper = imgWrapperEl as HTMLElement;
+            wrapper.style.backgroundColor = item.iconBackground === 'white' ? 'white' : item.iconBackground === 'black' ? 'black' : 'transparent';
+            if (item.iconBackground === 'white' || item.iconBackground === 'black') {
+              wrapper.classList.add('p-2');
+            } else {
+              wrapper.classList.remove('p-2');
+            }
+          }
+
+          // Handle busy loading indicator (clean, minimal corner spinner)
+          if (updates.isLoading !== undefined) {
+            const busyIndicator = imgWrapperEl.querySelector('.busy-indicator');
+            const busyBadge = imgWrapperEl.querySelector('.busy-badge');
+            if (busyBadge) busyBadge.remove();
+
+            if (updates.isLoading) {
+              if (!busyIndicator) {
+                const indicatorDiv = document.createElement('div');
+                indicatorDiv.className = 'busy-indicator absolute top-1 right-1 z-20 flex items-center justify-center w-4 h-4 rounded-full bg-neutral-900/90 border border-neutral-700/80 shadow-md pointer-events-none transition-all duration-200';
+                indicatorDiv.innerHTML = `
+                  <svg class="animate-spin w-2.5 h-2.5 text-blue-400" viewBox="0 0 24 24" fill="none">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+                  </svg>
+                `;
+                imgWrapperEl.appendChild(indicatorDiv);
+              }
+            } else {
+              if (busyIndicator) busyIndicator.remove();
+            }
+          }
+       }
+       
+       // Handle category titles
+       const h2El = el.querySelector('h2');
+       if (h2El && updates.title !== undefined) {
+           h2El.textContent = updates.title || 'Unknown';
+       }
+       
+       // Handle container titles
+       const h3El = el.querySelector('h3');
+       if (h3El && updates.title !== undefined) {
+           h3El.textContent = updates.title || 'Unknown';
+       }
+       
+       // Handle onclick URL
+       const contentEl = el.querySelector('.grid-stack-item-content');
+       if (contentEl && item.type === 'app' && updates.url !== undefined) {
+          contentEl.setAttribute('onclick', `if(!this.parentElement.classList.contains('ui-draggable-dragging') && !this.parentElement.classList.contains('grid-stack-item-dragging')) window.open('${updates.url}', '_blank')`);
+       }
+    }
+  };
+
   useEffect(() => {
     apiFetch('/api/settings')
       .then(res => res.ok ? res.json() : null)
       .then(settings => {
+        let layoutWillRemount = false;
         if (settings) {
-          if (settings.layout_size) setLayoutSize(settings.layout_size);
+          if (settings.layout_size) {
+            if (settings.layout_size !== localStorage.getItem('layoutSize')) {
+              layoutWillRemount = true;
+            }
+            setLayoutSize(settings.layout_size);
+            try { localStorage.setItem('layoutSize', settings.layout_size); } catch (e) {}
+          }
           if (settings.active_background) {
             if (settings.active_background.includes('photo-1472214103451')) {
               changeBackground('/default-background.jpg');
@@ -288,17 +574,28 @@ export default function App() {
             setUiBlur(settings.ui_blur);
             try { localStorage.setItem('uiBlur', String(settings.ui_blur)); } catch (e) {}
           }
-          if (settings.show_recycle_bin !== undefined) setShowRecycleBin(!!settings.show_recycle_bin);
+          if (settings.show_recycle_bin !== undefined) {
+            const nextShowRb = !!settings.show_recycle_bin;
+            if (String(nextShowRb) !== localStorage.getItem('showRecycleBin')) {
+              layoutWillRemount = true;
+            }
+            setShowRecycleBin(nextShowRb);
+            try { localStorage.setItem('showRecycleBin', String(nextShowRb)); } catch (e) {}
+          }
           if (settings.recycle_bin_json) {
              try {
-               setRecycleBin(JSON.parse(settings.recycle_bin_json));
+               const parsedRb = JSON.parse(settings.recycle_bin_json);
+               if (Array.isArray(parsedRb)) {
+                 setRecycleBin(parsedRb);
+                 try { localStorage.setItem('recycleBin', JSON.stringify(parsedRb)); } catch (e) {}
+               }
              } catch(e) {}
           }
         }
         if (settings && settings.shortcuts_json) {
           try {
             const parsed = JSON.parse(settings.shortcuts_json);
-            if (parsed && Array.isArray(parsed)) {
+            if (parsed && Array.isArray(parsed) && parsed.length > 0) {
               // Un-nest any containers or widgets that may have accidentally been dropped inside another container's children
               const sanitized: any[] = [];
               parsed.forEach((p: any) => {
@@ -309,7 +606,14 @@ export default function App() {
                     if (c && (c.type === 'container' || c.type === 'widget' || c.widgetType === 'terminal' || c.type === 'category')) {
                       sanitized.push(c); // Hoist accidental nested container back to top-level
                     } else if (c) {
-                      validChildren.push(c);
+                      validChildren.push({
+                        ...c,
+                        w: 1,
+                        iconUrl: (c?.type === 'app' && (isMonochromeOrBlackIcon(c?.iconUrl) || isJunkWikiIcon(c?.iconUrl)))
+                          ? (getFaviconUrl(c?.url) || c?.iconUrl)
+                          : c?.iconUrl,
+                        h: (!c.h || c.h < 8) ? 8 : c.h
+                      });
                     }
                   });
                   sanitized.push({ ...p, children: validChildren });
@@ -333,7 +637,12 @@ export default function App() {
                 try {
                   localStorage.setItem('shortcuts', dbShortcutsStr);
                 } catch (e) {}
+                deletedIdsRef.current.clear();
+                shortcutsRef.current = sanitizedClean;
                 setShortcuts(sanitizedClean);
+                if (!layoutWillRemount) {
+                  syncGridFromShortcutsRef.current(sanitizedClean);
+                }
               }
 
               // Background upgrade: query scrape-metadata to heal low-quality icons, caching checks to avoid reload spam
@@ -343,7 +652,17 @@ export default function App() {
               const now = Date.now();
               const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 
-              const lowQualityApps = parsed.filter((p: any) => 
+              const allAppsFlat: any[] = [];
+              sanitizedClean.forEach((p: any) => {
+                if (p?.type === 'app') allAppsFlat.push(p);
+                if (p?.type === 'container' && Array.isArray(p.children)) {
+                  p.children.forEach((c: any) => {
+                    if (c?.type === 'app') allAppsFlat.push(c);
+                  });
+                }
+              });
+
+              const lowQualityApps = allAppsFlat.filter((p: any) => 
                 p?.type === 'app' && 
                 p?.url && 
                 p?.url.startsWith('http') &&
@@ -395,214 +714,6 @@ export default function App() {
       });
   }, []);
 
-  const gridContainerRef = useRef<HTMLDivElement>(null);
-
-  const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const saveGridStateRef = useRef<() => void>(() => {});
-  const debouncedSaveGridState = (delay = 200) => {
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    saveTimeoutRef.current = setTimeout(() => {
-      saveGridStateRef.current();
-    }, delay);
-  };
-
-  const gridInstance = useRef<GridStack | null>(null);
-  const itemRegistry = useRef<Map<string, ShortcutItem>>(new Map());
-
-  const [layoutSize, setLayoutSize] = useState<LayoutSize>('medium');
-
-    const updateShortcutDynamically = (id: string, updates: Partial<ShortcutItem>) => {
-    // 1. Update React state and localStorage
-    setShortcuts(prev => {
-      const updateDeep = (list: ShortcutItem[]): ShortcutItem[] => {
-        return list.map(item => {
-          if (item.id === id) {
-            return { ...item, ...updates };
-          }
-          if (item.children) {
-            return { ...item, children: updateDeep(item.children) };
-          }
-          return item;
-        });
-      };
-      const updated = updateDeep(prev);
-      const cleanForStorage = (list: ShortcutItem[]): ShortcutItem[] => {
-        return list.map(item => {
-          const { isLoading, ...rest } = item;
-          if (rest.children) {
-            return { ...rest, children: cleanForStorage(rest.children) };
-          }
-          return rest as ShortcutItem;
-        });
-      };
-      const cleanUpdated = cleanForStorage(updated);
-      try {
-        localStorage.setItem('shortcuts', JSON.stringify(cleanUpdated));
-      } catch (e) {}
-      saveSettingsToDb({ shortcuts_json: JSON.stringify(cleanUpdated) });
-      return updated;
-    });
-    
-    // 2. Update the registry
-    const existing = itemRegistry.current.get(id);
-    if (existing) {
-       itemRegistry.current.set(id, { ...existing, ...updates });
-    }
-
-    // 3. Update the DOM element
-    const el = document.querySelector(`[gs-id="${id}"]`);
-    if (el) {
-       const item = { ...existing, ...updates } as ShortcutItem;
-       // Since it's an app, it has title and icon.
-       const titleEl = el.querySelector('span.font-medium');
-       if (titleEl && updates.title !== undefined) {
-         titleEl.textContent = updates.title || 'Unknown';
-       }
-       const imgWrapperEl = el.querySelector('.flex-1 > div');
-       const imgEl = el.querySelector('img');
-       if (imgEl && imgWrapperEl) {
-          const defaultIcon = '/default-globe.svg';
-          const domain = (() => { try { return new URL(item.url).hostname; } catch { return ''; } })();
-          const actualDomain = (() => { try { return getActualDomain(item.url); } catch { return ''; } })();
-          const primaryIcon = item.iconUrl || (actualDomain ? `https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${actualDomain}&size=128` : (domain ? `https://icon.horse/icon/${domain}` : defaultIcon));
-          
-          if (updates.iconUrl !== undefined || updates.url !== undefined || updates.title !== undefined) {
-             imgEl.src = item.iconUrl || primaryIcon;
-             imgEl.setAttribute('onload', `if(this.naturalWidth > 0 && this.naturalWidth <= 1 && this.naturalHeight <= 1) { this.onerror=null; this.src='${defaultIcon}'; }`);
-             imgEl.setAttribute('onerror', `this.onerror=null; this.src='${defaultIcon}';`);
-             imgEl.dataset.fallback = '0';
-          }
-          if (updates.invertIcon !== undefined) {
-            imgEl.style.filter = item.invertIcon ? 'invert(1)' : 'none';
-          }
-          if (updates.iconBackground !== undefined) {
-            const wrapper = imgWrapperEl as HTMLElement;
-            wrapper.style.backgroundColor = item.iconBackground === 'white' ? 'white' : item.iconBackground === 'black' ? 'black' : 'transparent';
-            if (item.iconBackground === 'white' || item.iconBackground === 'black') {
-              wrapper.classList.add('p-2');
-            } else {
-              wrapper.classList.remove('p-2');
-            }
-          }
-
-          // Handle busy loading indicator (clean, minimal corner spinner)
-          if (updates.isLoading !== undefined) {
-            const busyIndicator = imgWrapperEl.querySelector('.busy-indicator');
-            const busyBadge = imgWrapperEl.querySelector('.busy-badge');
-            if (busyBadge) busyBadge.remove(); // Clean up any legacy badges
-
-            if (updates.isLoading) {
-              if (!busyIndicator) {
-                const indicatorDiv = document.createElement('div');
-                indicatorDiv.className = 'busy-indicator absolute top-1 right-1 z-20 flex items-center justify-center w-4 h-4 rounded-full bg-neutral-900/90 border border-neutral-700/80 shadow-md pointer-events-none transition-all duration-200';
-                indicatorDiv.innerHTML = `
-                  <svg class="animate-spin w-2.5 h-2.5 text-blue-400" viewBox="0 0 24 24" fill="none">
-                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                    <path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-                  </svg>
-                `;
-                imgWrapperEl.appendChild(indicatorDiv);
-              }
-            } else {
-              if (busyIndicator) busyIndicator.remove();
-            }
-          }
-       }
-       
-       // Handle category titles
-       const h2El = el.querySelector('h2');
-       if (h2El && updates.title !== undefined) {
-           h2El.textContent = updates.title || 'Unknown';
-       }
-       
-       // Handle container titles
-       const h3El = el.querySelector('h3');
-       if (h3El && updates.title !== undefined) {
-           h3El.textContent = updates.title || 'Unknown';
-       }
-       
-       // Handle onclick URL
-       const contentEl = el.querySelector('.grid-stack-item-content');
-       if (contentEl && item.type === 'app' && updates.url !== undefined) {
-          contentEl.setAttribute('onclick', `if(!this.parentElement.classList.contains('ui-draggable-dragging') && !this.parentElement.classList.contains('grid-stack-item-dragging')) window.open('${updates.url}', '_blank')`);
-       }
-    }
-  };
-
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [newCategoryName, setNewCategoryName] = useState('');
-  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const saveStatusTimeoutRef = useRef<any>(null);
-  const [backupRestoring, setBackupRestoring] = useState(false);
-  const [backupMessage, setBackupMessage] = useState<string | null>(null);
-
-  const saveSettingsToDb = async (partialSettings: Record<string, any>, retries = 3): Promise<boolean> => {
-    setSaveStatus('saving');
-    for (let attempt = 1; attempt <= retries; attempt++) {
-      try {
-        const res = await apiFetch('/api/settings', {
-          method: 'PUT',
-          keepalive: true,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(partialSettings)
-        });
-        if (res.ok) {
-          setSaveStatus('saved');
-          if (saveStatusTimeoutRef.current) clearTimeout(saveStatusTimeoutRef.current);
-          saveStatusTimeoutRef.current = setTimeout(() => setSaveStatus('idle'), 2500);
-          return true;
-        }
-      } catch (e) {
-        console.warn(`[Settings] Save attempt ${attempt} failed:`, e);
-        if (attempt < retries) {
-          await new Promise(r => setTimeout(r, attempt * 250));
-        }
-      }
-    }
-    setSaveStatus('error');
-    return false;
-  };
-
-  const [shortcuts, setShortcuts] = useState<ShortcutItem[]>(() => {
-    const saved = localStorage.getItem('shortcuts');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (parsed && Array.isArray(parsed) && parsed.length > 0) {
-          const sanitized: any[] = [];
-          parsed.forEach((p: any) => {
-            if (!p) return;
-            if (p.type === 'container' && p.children && Array.isArray(p.children)) {
-              const validChildren: any[] = [];
-              p.children.forEach((c: any) => {
-                if (c && (c.type === 'container' || c.type === 'widget' || c.widgetType === 'terminal' || c.type === 'category')) {
-                  sanitized.push(c);
-                } else if (c) {
-                  validChildren.push(c);
-                }
-              });
-              sanitized.push({ ...p, children: validChildren });
-            } else {
-              sanitized.push(p);
-            }
-          });
-          return sanitized.filter((p: any) => !!p).map((p: any) => ({
-            ...p,
-            w: p?.type === 'app' ? 1 : p?.w,
-            h: (p.type === 'app' && (!p.h || p.h < 8)) ? 8 : (p.type === 'category' && (!p.h || p.h < 4) ? 4 : (p.type === 'container' && (!p.h || p.h < 8) ? (p.h ? p.h * 8 : 12) : ((p.type === 'widget' || p.widgetType === 'terminal') && (!p.h || p.h < 12) ? 24 : p.h)))
-          }));
-        }
-      } catch (e) {
-        console.error('Failed to parse shortcuts', e);
-      }
-    }
-    return [
-      { id: '1', title: 'Google', url: 'https://google.com', x: 0, y: 0, w: 1, h: 8, type: 'app' },
-      { id: '2', title: 'GitHub', url: 'https://github.com', x: 1, y: 0, w: 1, h: 8, type: 'app' },
-      { id: '3', title: 'YouTube', url: 'https://youtube.com', x: 2, y: 0, w: 1, h: 8, type: 'app' }
-    ];
-  });
-
 
 
   const getMaxColumns = (size = layoutSize) => {
@@ -652,8 +763,23 @@ export default function App() {
 
   const autoArrangeDashboardRef = useRef<() => void>();
 
-  const [showRecycleBin, setShowRecycleBin] = useState(false);
-  const [recycleBin, setRecycleBin] = useState<ShortcutItem[]>([]);
+  const [showRecycleBin, setShowRecycleBin] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('showRecycleBin') === 'true';
+    } catch (e) {
+      return false;
+    }
+  });
+  const [recycleBin, setRecycleBin] = useState<ShortcutItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('recycleBin');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (e) {}
+    return [];
+  });
   const [isRecycleBinModalOpen, setIsRecycleBinModalOpen] = useState(false);
 
   // Terminal Widgets mounted into GridStack nodes via React Portals
@@ -954,35 +1080,80 @@ export default function App() {
     };
 
     const handleRemove = (e: any) => {
-      const id = e.detail.id;
-      
-      // Lookup for recycle bin
-      const findD = (arr: any[], tid: string): any => {
+      const id = String(e.detail.id);
+      deletedIdsRef.current.add(id);
+
+      const findD = (arr: ShortcutItem[], tid: string): ShortcutItem | null => {
         for (const i of arr) {
-          if (i.id === tid) return i;
-          if (i.children) { const f = findD(i.children, tid); if (f) return f; }
+          if (String(i.id) === tid) return i;
+          if (i.children) {
+            const f = findD(i.children, tid);
+            if (f) return f;
+          }
         }
         return null;
       };
-      const fullItem = findD(shortcuts, id) || findD(JSON.parse(localStorage.getItem('shortcuts') || '[]'), id);
+
+      const el = document.querySelector(`[gs-id="${id}"]`);
+      let fullItem: ShortcutItem | null =
+        findD(shortcutsRef.current, id) ||
+        itemRegistry.current.get(id) ||
+        (() => {
+          try {
+            return findD(JSON.parse(localStorage.getItem('shortcuts') || '[]'), id);
+          } catch {
+            return null;
+          }
+        })();
+
+      // If removing a container with a live subGrid, snapshot its latest children so none are lost in Recycle Bin
+      if (el) {
+        const subGridInstance = (el as any).gridstackNode?.subGrid || (el.querySelector('.grid-stack') as any)?.gridstack;
+        if (subGridInstance && subGridInstance.engine?.nodes) {
+          const liveChildren: ShortcutItem[] = [];
+          subGridInstance.engine.nodes.forEach((cn: any) => {
+            const cid = String(cn.id || cn.el?.getAttribute('gs-id') || '');
+            if (!cid || cid === 'undefined') return;
+            deletedIdsRef.current.add(cid);
+            const childMeta = itemRegistry.current.get(cid) || findD(shortcutsRef.current, cid);
+            if (childMeta) {
+              const { isLoading, ...cleanChild } = childMeta;
+              liveChildren.push({
+                ...cleanChild,
+                x: cn.x !== undefined ? cn.x : cleanChild.x,
+                y: cn.y !== undefined ? cn.y : cleanChild.y,
+                w: cn.w !== undefined ? cn.w : cleanChild.w,
+                h: cn.h !== undefined ? cn.h : cleanChild.h,
+              });
+            }
+          });
+          if (fullItem && fullItem.type === 'container') {
+            fullItem = { ...fullItem, children: liveChildren };
+          }
+        }
+      }
+
+      if (fullItem && fullItem.children) {
+        fullItem.children.forEach(c => deletedIdsRef.current.add(String(c.id)));
+      }
+
       if (fullItem) {
+        const { isLoading, ...cleanItem } = fullItem;
         setRecycleBin(prev => {
-          if (prev.find(i => i.id === fullItem.id)) return prev;
-          const updated = [...prev, fullItem];
-          // Auto-saved by useEffect
-          return updated;
+          if (prev.find(i => String(i.id) === String(cleanItem.id))) return prev;
+          return [...prev, cleanItem as ShortcutItem];
         });
       }
 
-      if (gridInstance.current) {
-        const el = document.querySelector(`[gs-id="${id}"]`);
-        if (el) {
+      if (gridInstance.current && el) {
+        const prevInit = isInitializing.current;
+        isInitializing.current = true;
+        try {
           let removed = false;
-          // Try GridStack node's grid reference
           if ((el as any).gridstackNode && (el as any).gridstackNode.grid) {
-             (el as any).gridstackNode.grid.removeWidget(el, true);
-             removed = true;
-          } 
+            (el as any).gridstackNode.grid.removeWidget(el, true);
+            removed = true;
+          }
           if (!removed) {
             const parentGrid = el.closest('.grid-stack');
             if (parentGrid && (parentGrid as any).gridstack) {
@@ -993,35 +1164,35 @@ export default function App() {
           if (!removed) {
             gridInstance.current.removeWidget(el, true);
           }
-          
-          // Force remove from DOM if gridstack failed
           if (el.parentNode) {
             el.parentNode.removeChild(el);
           }
-
-          terminalMountsRef.current.delete(id);
-          setTerminalMounts(new Map(terminalMountsRef.current));
-          
-          // Force update React state
-          setShortcuts(prev => {
-            const removeDeep = (list: ShortcutItem[]): ShortcutItem[] => {
-              return list.filter(i => i.id !== id).map(i => {
-                if (i.children) return { ...i, children: removeDeep(i.children) };
-                return i;
-              });
-            };
-            const updated = removeDeep(prev);
-            try {
-              localStorage.setItem('shortcuts', JSON.stringify(updated));
-            } catch (e) {}
-            saveSettingsToDb({ shortcuts_json: JSON.stringify(updated) });
-            
-            // Trigger a resize event to ensure layout recalculations (instead of full reload)
-            setTimeout(() => window.dispatchEvent(new Event('resize')), 50);
-            return updated;
-          });
+        } finally {
+          isInitializing.current = prevInit;
         }
       }
+
+      terminalMountsRef.current.delete(id);
+      setTerminalMounts(new Map(terminalMountsRef.current));
+
+      setShortcuts(prev => {
+        const removeDeep = (list: ShortcutItem[]): ShortcutItem[] => {
+          return list
+            .filter(i => String(i.id) !== id)
+            .map(i => {
+              if (i.children) return { ...i, children: removeDeep(i.children) };
+              return i;
+            });
+        };
+        const updated = removeDeep(prev);
+        shortcutsRef.current = updated;
+        try {
+          localStorage.setItem('shortcuts', JSON.stringify(updated));
+        } catch (err) {}
+        saveSettingsToDb({ shortcuts_json: JSON.stringify(updated) });
+        setTimeout(() => window.dispatchEvent(new Event('resize')), 50);
+        return updated;
+      });
     };
 
     window.addEventListener('remove-shortcut', handleRemove);
@@ -1031,16 +1202,17 @@ export default function App() {
     };
   }, []);
 
-  
-  // Sync Recycle Bin safely with debouncing
+  // Sync Recycle Bin safely with debouncing and localStorage persistence
   useEffect(() => {
+    try {
+      localStorage.setItem('recycleBin', JSON.stringify(recycleBin));
+    } catch (e) {}
     if (!dataLoaded) return;
     const timer = setTimeout(() => {
       saveSettingsToDb({ recycle_bin_json: JSON.stringify(recycleBin) });
     }, 500);
     return () => clearTimeout(timer);
   }, [recycleBin, dataLoaded]);
-
 
   // Update layout size in local storage
   useEffect(() => {
@@ -1053,14 +1225,152 @@ export default function App() {
   const isInitializing = useRef(false);
   const allowSave = useRef(false);
 
+  const dragSettleTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const releasedOnBinRef = useRef<boolean>(false);
+
+  const startDragTracking = () => {
+    isDraggingRef.current = true;
+    releasedOnBinRef.current = false;
+    if (dragSettleTimerRef.current) {
+      clearTimeout(dragSettleTimerRef.current);
+      dragSettleTimerRef.current = null;
+    }
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+  };
+
+  const wasReleasedOverRecycleBin = (): boolean => {
+    const binEl = document.querySelector('.recycle-bin-zone');
+    if (!binEl) return false;
+    const rect = binEl.getBoundingClientRect();
+    const ptr = lastDragPointerRef.current;
+    if (ptr) {
+      const pad = 20;
+      if (
+        ptr.x >= rect.left - pad &&
+        ptr.x <= rect.right + pad &&
+        ptr.y >= rect.top - pad &&
+        ptr.y <= rect.bottom + pad
+      ) {
+        return true;
+      }
+    }
+    return binEl.classList.contains('ui-droppable-hover');
+  };
+
+  const finishDragCycle = () => {
+    document.body.classList.remove('container-is-dragging');
+    if (!isDraggingRef.current) return;
+
+    if (wasReleasedOverRecycleBin()) {
+      releasedOnBinRef.current = true;
+    }
+
+    if (dragSettleTimerRef.current) {
+      clearTimeout(dragSettleTimerRef.current);
+    }
+
+    let settleAttempts = 0;
+    const settle = () => {
+      settleAttempts++;
+      if (
+        settleAttempts <= 5 &&
+        document.querySelector('.ui-draggable-dragging, .grid-stack-item-dragging')
+      ) {
+        dragSettleTimerRef.current = setTimeout(settle, 60);
+        return;
+      }
+
+      dragSettleTimerRef.current = null;
+      isDraggingRef.current = false;
+      lastDragPointerRef.current = null;
+      const releasedOnBin = releasedOnBinRef.current;
+      releasedOnBinRef.current = false;
+
+      if (releasedOnBin && pendingRemovedIdsRef.current.size > 0) {
+        const findD = (arr: ShortcutItem[], tid: string): ShortcutItem | null => {
+          for (const i of arr) {
+            if (String(i.id) === tid) return i;
+            if (i.children) {
+              const f = findD(i.children, tid);
+              if (f) return f;
+            }
+          }
+          return null;
+        };
+
+        const toRecycle: ShortcutItem[] = [];
+        pendingRemovedIdsRef.current.forEach(rawId => {
+          const stillInGrid = document.querySelector(`.grid-stack [gs-id="${rawId}"]`);
+          if (!stillInGrid) {
+            deletedIdsRef.current.add(rawId);
+            const fullItem = findD(shortcutsRef.current, rawId) || itemRegistry.current.get(rawId);
+            if (fullItem) {
+              if (fullItem.children) {
+                fullItem.children.forEach(c => deletedIdsRef.current.add(String(c.id)));
+              }
+              const { isLoading, ...cleanItem } = fullItem;
+              toRecycle.push(cleanItem as ShortcutItem);
+            }
+          }
+        });
+
+        if (toRecycle.length > 0) {
+          setRecycleBin(prev => {
+            const next = [...prev];
+            toRecycle.forEach(item => {
+              if (!next.find(existing => String(existing.id) === String(item.id))) {
+                next.push(item);
+              }
+            });
+            return next;
+          });
+        }
+      }
+
+      pendingRemovedIdsRef.current.clear();
+      debouncedSaveGridState(60);
+    };
+
+    dragSettleTimerRef.current = setTimeout(settle, 80);
+  };
+
+  // Explicit imperative sync helper (used ONLY when remote DB shortcuts differ on initial fetch)
+  syncGridFromShortcutsRef.current = (list: ShortcutItem[]) => {
+    if (!gridInstance.current) return;
+    if (isDraggingRef.current) {
+      setTimeout(() => syncGridFromShortcutsRef.current(list), 250);
+      return;
+    }
+    const prevInit = isInitializing.current;
+    isInitializing.current = true;
+    try {
+      const registerAll = (arr: ShortcutItem[]) => {
+        arr.forEach(i => {
+          itemRegistry.current.set(String(i.id), { ...i, id: String(i.id) });
+          if (i.children) registerAll(i.children);
+        });
+      };
+      registerAll(list);
+      gridInstance.current.removeAll(true);
+      terminalMountsRef.current.clear();
+      setTerminalMounts(new Map());
+      list.forEach(item => addWidgetToGrid(item));
+    } finally {
+      isInitializing.current = prevInit;
+    }
+  };
+
   // Initialize GridStack
   useEffect(() => {
     if (!gridContainerRef.current) return;
     isInitializing.current = true;
-    
+
     currentCols.current = getColumns(layoutSize);
     gridContainerRef.current.innerHTML = '';
-    
+
     const calculateMinRows = () => {
       if (typeof window === 'undefined') return 1;
       const availableHeight = window.innerHeight - 240;
@@ -1096,27 +1406,28 @@ export default function App() {
       }
     } as any, gridContainerRef.current);
 
-    // Initial load silently
-    gridInstance.current.removeAll();
-    terminalMountsRef.current.clear();
-    setTerminalMounts(new Map());
-    shortcuts.forEach(item => addWidgetToGrid(item));
+    const initialShortcuts = shortcutsRef.current;
 
-    isInitializing.current = false;
-    allowSave.current = dataLoaded;
-
-    // Now listen to events
-    
-    // Ensure all items are in registry
+    // Ensure all items are in registry prior to mounting
     const addToRegistry = (list: ShortcutItem[]) => {
       list.forEach(i => {
         itemRegistry.current.set(String(i.id), { ...i, id: String(i.id) });
         if (i.children) addToRegistry(i.children);
       });
     };
-    addToRegistry(shortcuts);
+    addToRegistry(initialShortcuts);
 
-    const handleGridChange = (event, items) => {
+    // Initial load silently
+    gridInstance.current.removeAll(true);
+    terminalMountsRef.current.clear();
+    setTerminalMounts(new Map());
+    initialShortcuts.forEach(item => addWidgetToGrid(item));
+
+    isInitializing.current = false;
+    allowSave.current = dataLoaded;
+
+    const handleGridChange = (_event?: any, items?: any[]) => {
+      if (isInitializing.current) return;
       // If a container was resized, make sure its subgrid column count matches
       if (items && gridInstance.current) {
         (items as any[]).forEach(item => {
@@ -1128,72 +1439,78 @@ export default function App() {
             }
             if (widthChanged && (item.subGrid as any).updateMinSize) {
               setTimeout(() => {
-                 (item.subGrid as any).updateMinSize();
+                (item.subGrid as any).updateMinSize();
               }, 150);
             }
           }
         });
       }
-      debouncedSaveGridState();
+      if (!isDraggingRef.current) {
+        debouncedSaveGridState();
+      }
     };
-    
-    const handleRemovedEvent = (e: any, items: any[]) => {
-      console.log('REMOVED EVENT:', items.map(n => ({ id: n.id || n.el?.getAttribute('gs-id'), inDOM: document.body.contains(n.el) })));
+
+    const handleRemovedEvent = (_e: any, items: any[]) => {
+      if (isInitializing.current) return;
       if (items) {
         items.forEach(node => {
-          const rawId = node.id || node.el?.getAttribute('gs-id');
+          const rawId = node?.id || node?.el?.getAttribute('gs-id');
           if (rawId) {
-            // Check if it's still in the DOM after a tiny delay (meaning it was moved to another grid, not deleted)
-            setTimeout(() => {
-              const el = document.querySelector(`[gs-id="${rawId}"]`);
-              if (el && document.body.contains(el)) {
-                 console.log('Item still in DOM, was moved to another grid, not recycled:', rawId);
-                 return; // Do not recycle!
-              }
-              
-              let fullItem = itemRegistry.current.get(rawId);
-              if (!fullItem) {
-                 const findD = (arr: any[], id: string): any => {
-                   for (const i of arr) {
-                     if (i.id === id) return i;
-                     if (i.children) { const f = findD(i.children, id); if (f) return f; }
-                   }
-                   return null;
-                 };
-                 fullItem = findD(JSON.parse(localStorage.getItem('shortcuts') || '[]'), rawId);
-              }
-              if (fullItem) {
-                setRecycleBin(prev => {
-                  if (prev.find(i => i.id === fullItem.id)) return prev;
-                  const updated = [...prev, fullItem];
-                  return updated;
-                });
-              }
-            }, 50);
+            pendingRemovedIdsRef.current.add(String(rawId));
           }
         });
       }
-      handleGridChange(e, items);
+      if (!isDraggingRef.current) {
+        debouncedSaveGridState(100);
+      }
     };
     handleRemovedEventRef.current = handleRemovedEvent;
 
-    gridInstance.current.on('change', (e, items) => { handleGridChange(e, items); });
+    gridInstance.current.on('change', handleGridChange);
     gridInstance.current.on('added', handleGridChange);
     gridInstance.current.on('removed', handleRemovedEvent);
 
-    gridInstance.current.on('dragstart', (e: any, el: any) => {
+    gridInstance.current.on('dragstart', (_e: any, el: any) => {
+      startDragTracking();
       if (el && (el.classList.contains('container-grid-item') || el.getAttribute('data-item-type') === 'container')) {
         document.body.classList.add('container-is-dragging');
       }
     });
-    const cleanupDragState = () => {
-      document.body.classList.remove('container-is-dragging');
-    };
     gridInstance.current.on('dragstop', () => {
-      cleanupDragState();
-      debouncedSaveGridState(50);
+      finishDragCycle();
     });
-    window.addEventListener('mouseup', cleanupDragState);
+    gridInstance.current.on('resizestart', () => {
+      startDragTracking();
+    });
+    gridInstance.current.on('resizestop', () => {
+      finishDragCycle();
+    });
+
+    const trackDragPointer = (ev: MouseEvent | TouchEvent) => {
+      if (!isDraggingRef.current && !document.querySelector('.ui-draggable-dragging, .grid-stack-item-dragging')) {
+        return;
+      }
+      if ('touches' in ev && ev.touches.length > 0) {
+        lastDragPointerRef.current = { x: ev.touches[0].clientX, y: ev.touches[0].clientY };
+      } else if ('changedTouches' in ev && ev.changedTouches.length > 0) {
+        lastDragPointerRef.current = { x: ev.changedTouches[0].clientX, y: ev.changedTouches[0].clientY };
+      } else if ('clientX' in ev) {
+        lastDragPointerRef.current = { x: ev.clientX, y: ev.clientY };
+      }
+    };
+
+    const handleGlobalDragEnd = (ev: MouseEvent | TouchEvent) => {
+      trackDragPointer(ev);
+      document.body.classList.remove('container-is-dragging');
+      if (isDraggingRef.current) {
+        finishDragCycle();
+      }
+    };
+
+    window.addEventListener('mousemove', trackDragPointer, { passive: true });
+    window.addEventListener('touchmove', trackDragPointer, { passive: true });
+    window.addEventListener('mouseup', handleGlobalDragEnd);
+    window.addEventListener('touchend', handleGlobalDragEnd);
 
     const handleResize = () => {
       allowSave.current = false;
@@ -1210,13 +1527,13 @@ export default function App() {
           }
         });
       }
-      
+
       const newCellHeight = getCellHeight(layoutSize);
       gridInstance.current.cellHeight(newCellHeight);
-      
+
       // Also update any subgrids
       gridInstance.current.engine.nodes.forEach(node => {
-        const sub = node.subGrid || node.el?.querySelector('.grid-stack')?.gridstack;
+        const sub = (node as any).subGrid || (node.el?.querySelector('.grid-stack') as any)?.gridstack;
         if (sub) {
           sub.cellHeight(newCellHeight);
         }
@@ -1232,7 +1549,6 @@ export default function App() {
       }, 150);
     };
 
-    
     const handleContextMenu = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
       if (target.closest('#app-context-menu')) return;
@@ -1241,48 +1557,44 @@ export default function App() {
         e.preventDefault();
         const id = itemEl.getAttribute('gs-id');
         if (id) {
-          // Find the shortcut
-          setShortcuts(prev => {
-            const findDeep = (list: ShortcutItem[], searchId: string): ShortcutItem | null => {
-               for (const i of list) {
-                 if (i.id === searchId) return i;
-                 if (i.children) {
-                   const found = findDeep(i.children, searchId);
-                   if (found) return found;
-                 }
-               }
-               return null;
-            };
-            const found = findDeep(prev, id);
-            if (found && found.type !== 'category') {
-              const menuWidth = 270;
-              const settingsEl = document.getElementById('settings-panel');
-              const isSettingsExpanded = settingsEl && !settingsEl.classList.contains('translate-x-full');
-              const rightEdge = isSettingsExpanded ? window.innerWidth - 390 : window.innerWidth;
-              let targetX = e.clientX;
-              if (targetX + menuWidth > rightEdge) {
-                targetX = Math.max(10, e.clientX - menuWidth);
-              }
-
-              setContextMenu({
-                visible: true,
-                x: targetX,
-                y: Math.min(e.clientY, window.innerHeight - 520),
-                shortcut: found,
-                extraIcons: [],
-                isScanning: false
-              });
-              setQuickIconSearch('');
-              setSearchedIcons([]);
-              setFailedIconUrls(new Set());
-              if (found.url && found.type !== 'container') {
-                const brand = getDomainBrand(found.url);
-                const titleClean = (found.title || '').split(/[-|–|—|:•·]/)[0].trim();
-                scanQuickIcons(found.url, brand || titleClean || '');
+          const findDeep = (list: ShortcutItem[], searchId: string): ShortcutItem | null => {
+            for (const i of list) {
+              if (String(i.id) === String(searchId)) return i;
+              if (i.children) {
+                const found = findDeep(i.children, searchId);
+                if (found) return found;
               }
             }
-            return prev;
-          });
+            return null;
+          };
+          const found = findDeep(shortcutsRef.current, id) || itemRegistry.current.get(String(id)) || null;
+          if (found && found.type !== 'category') {
+            const menuWidth = 270;
+            const settingsEl = document.getElementById('settings-panel');
+            const isSettingsExpanded = settingsEl && !settingsEl.classList.contains('translate-x-full');
+            const rightEdge = isSettingsExpanded ? window.innerWidth - 390 : window.innerWidth;
+            let targetX = e.clientX;
+            if (targetX + menuWidth > rightEdge) {
+              targetX = Math.max(10, e.clientX - menuWidth);
+            }
+
+            setContextMenu({
+              visible: true,
+              x: targetX,
+              y: Math.min(e.clientY, window.innerHeight - 520),
+              shortcut: found,
+              extraIcons: [],
+              isScanning: false
+            });
+            setQuickIconSearch('');
+            setSearchedIcons([]);
+            setFailedIconUrls(new Set());
+            if (found.url && found.type !== 'container') {
+              const brand = getDomainBrand(found.url);
+              const titleClean = (found.title || '').split(/[-|–|—|:•·]/)[0].trim();
+              scanQuickIcons(found.url, brand || titleClean || '');
+            }
+          }
         }
       } else {
         setContextMenu({ visible: false, x: 0, y: 0, shortcut: null });
@@ -1302,7 +1614,11 @@ export default function App() {
     window.addEventListener('orientationchange', debouncedResize);
 
     return () => {
-      window.removeEventListener('mouseup', cleanupDragState);
+      isInitializing.current = true;
+      window.removeEventListener('mousemove', trackDragPointer);
+      window.removeEventListener('touchmove', trackDragPointer);
+      window.removeEventListener('mouseup', handleGlobalDragEnd);
+      window.removeEventListener('touchend', handleGlobalDragEnd);
       window.removeEventListener('resize', debouncedResize);
       window.removeEventListener('orientationchange', debouncedResize);
       window.removeEventListener('contextmenu', handleContextMenu);
@@ -1310,8 +1626,9 @@ export default function App() {
       if (gridInstance.current) {
         gridInstance.current.off('change', handleGridChange);
         gridInstance.current.off('added', handleGridChange);
-        gridInstance.current.off('removed', handleGridChange);
+        gridInstance.current.off('removed', handleRemovedEvent);
         gridInstance.current.destroy(false);
+        gridInstance.current = null;
       }
     };
   }, [layoutSize, showRecycleBin]); // Re-init grid when layoutSize changes or recycle bin toggles
@@ -1322,36 +1639,29 @@ export default function App() {
     }
   }, [dataLoaded]);
 
-  const prevShortcutsRef = useRef<string>(JSON.stringify(shortcuts));
-  useEffect(() => {
-    const currentStr = JSON.stringify(shortcuts);
-    if (prevShortcutsRef.current !== currentStr) {
-      prevShortcutsRef.current = currentStr;
-      if (gridInstance.current && !isInitializing.current) {
-        gridInstance.current.removeAll();
-        terminalMountsRef.current.clear();
-        setTerminalMounts(new Map());
-        shortcuts.forEach(item => addWidgetToGrid(item));
-      }
-    }
-  }, [shortcuts]);
-
   const saveGridState = () => {
     saveGridStateRef.current = saveGridState;
 
     if (!gridInstance.current || isInitializing.current || !allowSave.current) return;
+
+    // Never snapshot GridStack mid-drag (e.g., while an item is detached between a container subGrid and main grid)
+    if (isDraggingRef.current || document.querySelector('.ui-draggable-dragging, .grid-stack-item-dragging')) {
+      debouncedSaveGridState(200);
+      return;
+    }
+
     const extractNodes = (grid: any): any[] => {
       if (!grid || !grid.engine || !grid.engine.nodes) return [];
       return grid.engine.nodes.map((node: any) => {
-        const rawId = node.id || node.el?.getAttribute("gs-id");
+        const rawId = node.id || node.el?.getAttribute('gs-id');
         const id = rawId ? String(rawId) : undefined;
         if (!id || id === 'undefined' || node.el?.classList.contains('grid-stack-placeholder')) {
           return null;
         }
-        const x = node.x !== undefined ? node.x : (node.el ? Number(node.el.getAttribute("gs-x")) : 0);
-        const y = node.y !== undefined ? node.y : (node.el ? Number(node.el.getAttribute("gs-y")) : 0);
-        const w = node.w !== undefined ? node.w : (node.el ? Number(node.el.getAttribute("gs-w")) : 1);
-        const h = node.h !== undefined ? node.h : (node.el ? Number(node.el.getAttribute("gs-h")) : 1);
+        const x = node.x !== undefined ? node.x : (node.el ? Number(node.el.getAttribute('gs-x')) : 0);
+        const y = node.y !== undefined ? node.y : (node.el ? Number(node.el.getAttribute('gs-y')) : 0);
+        const w = node.w !== undefined ? node.w : (node.el ? Number(node.el.getAttribute('gs-w')) : 1);
+        const h = node.h !== undefined ? node.h : (node.el ? Number(node.el.getAttribute('gs-h')) : 1);
         const res: any = { id, x, y, w, h };
         const subGridInstance = node.subGrid || node.el?.querySelector('.grid-stack')?.gridstack;
         if (subGridInstance) {
@@ -1360,10 +1670,10 @@ export default function App() {
         return res;
       }).filter(Boolean);
     };
+
     const items = extractNodes(gridInstance.current);
     if (!items || items.length === 0) return;
 
-    // Deep find helper
     const findDeep = (list: ShortcutItem[], searchId: string): ShortcutItem | null => {
       for (const i of list) {
         if (String(i.id) === searchId) return i;
@@ -1383,7 +1693,7 @@ export default function App() {
       for (const [k, v] of itemRegistry.current.entries()) {
         if (String(k) === strId || String(v?.id) === strId) return v;
       }
-      let found = findDeep(shortcuts, strId);
+      let found = findDeep(shortcutsRef.current, strId);
       if (!found) {
         try {
           found = findDeep(JSON.parse(localStorage.getItem('shortcuts') || '[]'), strId);
@@ -1392,19 +1702,24 @@ export default function App() {
       return found;
     };
 
-    // Recursive map to preserve children
+    // Recursive map to preserve children and metadata
     const mapItem = (item: any): ShortcutItem | null => {
       const rawId = item.id || item.content?.match(/gs-id="([^"]+)"/)?.[1] || item.el?.getAttribute('gs-id');
       const id = rawId ? String(rawId) : null;
-      const existing = id ? safeFind(id) : null;
+      if (!id || deletedIdsRef.current.has(id)) return null;
+      const existing = safeFind(id);
       if (!existing) return null;
 
-      const childrenData = item.children || item.subGrid?.children || item.subGridOpts?.children;
-      const mappedChildren = (childrenData && Array.isArray(childrenData))
-        ? childrenData.map(mapItem).filter(Boolean) as ShortcutItem[]
-        : [];
+      const hasExtractedChildren = Array.isArray(item.children);
+      const mappedChildren = hasExtractedChildren
+        ? (item.children.map(mapItem).filter(Boolean) as ShortcutItem[])
+        : undefined;
 
       const { el, subGrid, subGridOpts, content, isLoading, ...restExisting } = existing as any;
+      const preservedChildren = hasExtractedChildren
+        ? (mappedChildren && mappedChildren.length > 0 ? mappedChildren : undefined)
+        : restExisting.children;
+
       return {
         ...restExisting,
         id: String(existing.id || id),
@@ -1412,14 +1727,95 @@ export default function App() {
         y: item.y !== undefined ? item.y : restExisting.y,
         w: item.w !== undefined ? item.w : restExisting.w,
         h: item.h !== undefined ? item.h : restExisting.h,
-        children: mappedChildren.length > 0 ? mappedChildren : undefined
+        children: preservedChildren
       };
     };
 
     const updated = items.map(mapItem).filter(Boolean) as ShortcutItem[];
     if (updated.length === 0) return;
-    
-    // Keep itemRegistry up to date with the latest tree structure!
+
+    // Zero Unintended Data Loss Guard:
+    // Rescue any shortcut or container from shortcutsRef.current that was NOT explicitly deleted
+    // (e.g., if GridStack dropped an item in a dead zone during dragOut between containers).
+    const collectPresentIds = (list: ShortcutItem[], out = new Set<string>()): Set<string> => {
+      for (const item of list) {
+        out.add(String(item.id));
+        if (item.children) collectPresentIds(item.children, out);
+      }
+      return out;
+    };
+    const presentIds = collectPresentIds(updated);
+
+    const prevList = shortcutsRef.current || [];
+    for (const prevItem of prevList) {
+      const prevId = String(prevItem.id);
+      if (!presentIds.has(prevId) && !deletedIdsRef.current.has(prevId)) {
+        const { isLoading, ...cleanPrev } = prevItem;
+        const rescuedChildren = cleanPrev.children
+          ? cleanPrev.children
+              .filter(c => !presentIds.has(String(c.id)) && !deletedIdsRef.current.has(String(c.id)))
+              .map(({ isLoading: _l, ...restC }) => restC as ShortcutItem)
+          : undefined;
+        const rescuedItem: ShortcutItem = {
+          ...(cleanPrev as ShortcutItem),
+          children: rescuedChildren && rescuedChildren.length > 0 ? rescuedChildren : undefined
+        };
+        updated.push(rescuedItem);
+        presentIds.add(prevId);
+        if (rescuedItem.children) {
+          rescuedItem.children.forEach(c => presentIds.add(String(c.id)));
+        }
+        if (gridInstance.current && !document.querySelector(`.grid-stack [gs-id="${prevId}"]`)) {
+          const prevInit = isInitializing.current;
+          isInitializing.current = true;
+          try {
+            addWidgetToGrid(rescuedItem);
+          } finally {
+            isInitializing.current = prevInit;
+          }
+        }
+      } else if (prevItem.type === 'container' && Array.isArray(prevItem.children)) {
+        // Container exists, verify none of its children vanished without moving elsewhere or being deleted
+        for (const prevChild of prevItem.children) {
+          const childId = String(prevChild.id);
+          if (!presentIds.has(childId) && !deletedIdsRef.current.has(childId)) {
+            const { isLoading, ...cleanChild } = prevChild;
+            const rescuedChild = cleanChild as ShortcutItem;
+            const targetContainer = updated.find(u => String(u.id) === prevId && u.type === 'container');
+            if (targetContainer) {
+              targetContainer.children = [...(targetContainer.children || []), rescuedChild];
+              presentIds.add(childId);
+              const containerEl = document.querySelector(`[gs-id="${prevId}"]`);
+              const targetSubGrid = (containerEl as any)?.gridstackNode?.subGrid || (containerEl?.querySelector('.grid-stack') as any)?.gridstack;
+              if (targetSubGrid && !document.querySelector(`.grid-stack [gs-id="${childId}"]`)) {
+                const prevInit = isInitializing.current;
+                isInitializing.current = true;
+                try {
+                  addWidgetToGrid(rescuedChild, targetSubGrid);
+                  targetSubGrid.updateMinSize?.();
+                } finally {
+                  isInitializing.current = prevInit;
+                }
+              }
+            } else {
+              updated.push(rescuedChild);
+              presentIds.add(childId);
+              if (gridInstance.current && !document.querySelector(`.grid-stack [gs-id="${childId}"]`)) {
+                const prevInit = isInitializing.current;
+                isInitializing.current = true;
+                try {
+                  addWidgetToGrid(rescuedChild);
+                } finally {
+                  isInitializing.current = prevInit;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Keep itemRegistry up to date with the latest tree structure
     const refreshRegistry = (list: ShortcutItem[]) => {
       list.forEach(i => {
         itemRegistry.current.set(String(i.id), { ...i, id: String(i.id) });
@@ -1428,12 +1824,12 @@ export default function App() {
     };
     refreshRegistry(updated);
 
+    shortcutsRef.current = updated;
     try {
       localStorage.setItem('shortcuts', JSON.stringify(updated));
     } catch (e) {}
 
     saveSettingsToDb({ shortcuts_json: JSON.stringify(updated) });
-
     setShortcuts(updated);
   };
   saveGridStateRef.current = saveGridState;
@@ -1665,7 +2061,8 @@ export default function App() {
             }
           };
 
-          subGrid.on('dragstart', (e, el) => {
+          subGrid.on('dragstart', () => {
+            startDragTracking();
             if (subGridEl) {
               const parentContainer = subGridEl.closest('.grid-stack-item');
               if (parentContainer) {
@@ -1674,7 +2071,7 @@ export default function App() {
               }
             }
           });
-          subGrid.on('dragstop', (e, el) => {
+          subGrid.on('dragstop', () => {
             if (subGridEl) {
               const parentContainer = subGridEl.closest('.grid-stack-item');
               if (parentContainer) {
@@ -1682,22 +2079,31 @@ export default function App() {
                 (parentContainer as HTMLElement).style.zIndex = '';
               }
             }
-            debouncedSaveGridState(50);
+            finishDragCycle();
           });
           subGrid.on('added', () => {
+            if (isInitializing.current) return;
             updateMinSize();
-            debouncedSaveGridState(100);
+            if (!isDraggingRef.current) {
+              debouncedSaveGridState(100);
+            }
           });
           subGrid.on('removed', (e, items) => {
+            if (isInitializing.current) return;
             updateMinSize();
             if (items) {
               handleRemovedEventRef.current?.(e, items);
             }
-            debouncedSaveGridState(100);
+            if (!isDraggingRef.current) {
+              debouncedSaveGridState(100);
+            }
           });
           subGrid.on('change', () => {
+            if (isInitializing.current) return;
             updateMinSize();
-            debouncedSaveGridState(100);
+            if (!isDraggingRef.current) {
+              debouncedSaveGridState(100);
+            }
           });
           (subGrid as any).updateMinSize = updateMinSize;
           setTimeout(() => updateMinSize(), 50);
@@ -1707,7 +2113,7 @@ export default function App() {
 
   const handleAddShortcut = (app: {title: string, url: string, iconUrl?: string}) => {
     if (!gridInstance.current) return;
-    
+
     const resolvedIcon = app.iconUrl || getFaviconUrl(app.url);
     const resolvedTitle = app.title || getDomainBrand(app.url) || 'App';
     const needsScrape = !!(app.url && app.url.startsWith('http'));
@@ -1722,8 +2128,13 @@ export default function App() {
       h: 8,
     };
 
+    deletedIdsRef.current.delete(String(newItem.id));
+    itemRegistry.current.set(String(newItem.id), newItem);
+    addWidgetToGrid(newItem);
+
     setShortcuts(prev => {
       const updated = [...prev, newItem];
+      shortcutsRef.current = updated;
       try {
         localStorage.setItem('shortcuts', JSON.stringify(updated));
       } catch (e) {}
@@ -1731,9 +2142,8 @@ export default function App() {
       return updated;
     });
 
-    addWidgetToGrid(newItem);
     setSearchQuery('');
-    
+
     // Background metadata check to enhance shortcut with high-res SVG or official brand logo from actual domain
     if (needsScrape) {
       setTimeout(() => updateShortcutDynamically(newItem.id, { isLoading: false }), 20000);
@@ -1765,9 +2175,7 @@ export default function App() {
       });
     }
 
-    setTimeout(() => {
-      saveGridState();
-    }, 100);
+    debouncedSaveGridState(100);
   };
 
   const addContainerToGrid = (title: string) => {
@@ -1780,9 +2188,14 @@ export default function App() {
       w: 1, // 1 app wide
       h: 8 + (layoutSize === 'small' ? 4 : layoutSize === 'large' ? 3 : 4), // 8 for 1 app + extra for padding
     };
-    
+
+    deletedIdsRef.current.delete(String(newItem.id));
+    itemRegistry.current.set(String(newItem.id), newItem);
+    addWidgetToGrid(newItem);
+
     setShortcuts(prev => {
       const updated = [...prev, newItem];
+      shortcutsRef.current = updated;
       try {
         localStorage.setItem('shortcuts', JSON.stringify(updated));
       } catch (e) {}
@@ -1790,12 +2203,8 @@ export default function App() {
       return updated;
     });
 
-    addWidgetToGrid(newItem);
     setNewCategoryName('');
-    
-    setTimeout(() => {
-      saveGridState();
-    }, 100);
+    debouncedSaveGridState(100);
   };
 
   const addTerminalWidget = (customTitle = 'Terminal') => {
@@ -1820,8 +2229,13 @@ export default function App() {
       }
     };
 
+    deletedIdsRef.current.delete(String(newItem.id));
+    itemRegistry.current.set(String(newItem.id), newItem);
+    addWidgetToGrid(newItem);
+
     setShortcuts(prev => {
       const updated = [...prev, newItem];
+      shortcutsRef.current = updated;
       try {
         localStorage.setItem('shortcuts', JSON.stringify(updated));
       } catch (e) {}
@@ -1829,11 +2243,7 @@ export default function App() {
       return updated;
     });
 
-    addWidgetToGrid(newItem);
-
-    setTimeout(() => {
-      saveGridState();
-    }, 100);
+    debouncedSaveGridState(100);
   };
 
   const updateWidgetConfig = (id: string, newConfig: Record<string, any>) => {
@@ -1876,7 +2286,7 @@ export default function App() {
     for (const node of rootNodes) {
       const el = node.el;
       const id = node.id || el?.getAttribute('gs-id');
-      const registered = (id ? itemRegistry.current.get(id) : null) || shortcuts.find(s => s.id === id);
+      const registered = (id ? itemRegistry.current.get(String(id)) : null) || shortcutsRef.current.find(s => String(s.id) === String(id));
       const itemType = registered?.type || (node.subGrid ? 'container' : 'app');
 
       if (itemType === 'category') {
@@ -2116,15 +2526,19 @@ export default function App() {
         };
 
         // Instantly add it
+        deletedIdsRef.current.delete(String(newItem.id));
+        itemRegistry.current.set(String(newItem.id), newItem);
+        addWidgetToGrid(newItem);
         setShortcuts(prev => {
           const updated = [...prev, newItem];
+          shortcutsRef.current = updated;
           try {
             localStorage.setItem('shortcuts', JSON.stringify(updated));
           } catch (e) {}
           saveSettingsToDb({ shortcuts_json: JSON.stringify(updated) });
           return updated;
         });
-        addWidgetToGrid(newItem);
+        debouncedSaveGridState(100);
 
         // Fetch metadata in the background
         setTimeout(() => updateShortcutDynamically(newId, { isLoading: false }), 20000);
@@ -2351,15 +2765,19 @@ export default function App() {
                         };
 
                         // Instantly add it
+                        deletedIdsRef.current.delete(String(newItem.id));
+                        itemRegistry.current.set(String(newItem.id), newItem);
+                        addWidgetToGrid(newItem);
                         setShortcuts(prev => {
                           const updated = [...prev, newItem];
+                          shortcutsRef.current = updated;
                           try {
                             localStorage.setItem('shortcuts', JSON.stringify(updated));
                           } catch (e) {}
                           saveSettingsToDb({ shortcuts_json: JSON.stringify(updated) });
                           return updated;
                         });
-                        addWidgetToGrid(newItem);
+                        debouncedSaveGridState(100);
 
                         // Fetch metadata in the background
                         setTimeout(() => updateShortcutDynamically(newId, { isLoading: false }), 20000);
@@ -2568,6 +2986,7 @@ export default function App() {
                 onClick={() => {
                   const val = !showRecycleBin;
                   setShowRecycleBin(val);
+                  try { localStorage.setItem('showRecycleBin', String(val)); } catch (e) {}
                   saveSettingsToDb({ show_recycle_bin: val });
                 }}
                 className={`w-11 h-6 rounded-full transition-colors relative ${showRecycleBin ? 'bg-emerald-500' : 'bg-neutral-700'}`}
@@ -3300,29 +3719,31 @@ export default function App() {
                         <button 
                           onClick={() => {
                             // Restore item
-                            setRecycleBin(prev => {
-                               const updated = prev.filter(i => i.id !== item.id);
-                               // Auto-saved by useEffect
-                               return updated;
-                            });
-                            
-                            // It will need to be re-added to the shortcuts state, and rendered by grid stack!
-                            // Note: We use addWidgetToGrid for smooth entry!
+                            const restoreId = String(item.id);
+                            deletedIdsRef.current.delete(restoreId);
+                            if (item.children) {
+                              item.children.forEach(c => deletedIdsRef.current.delete(String(c.id)));
+                            }
+
+                            setRecycleBin(prev => prev.filter(i => String(i.id) !== restoreId));
+
+                            const registerRestored = (entry: ShortcutItem) => {
+                              itemRegistry.current.set(String(entry.id), { ...entry, id: String(entry.id) });
+                              if (entry.children) entry.children.forEach(registerRestored);
+                            };
+                            registerRestored(item);
+
                             setShortcuts(prev => {
-                               // Make sure it doesn't already exist
-                               if (prev.find(i => i.id === item.id)) return prev;
-                               const updated = [...prev, item];
-                               // fetch removed to prevent race conditions with saveGridState which runs momentarily
-                               return updated;
+                              if (prev.find(i => String(i.id) === restoreId)) return prev;
+                              const updated = [...prev, item];
+                              shortcutsRef.current = updated;
+                              return updated;
                             });
-                            
-                            // Inject into GridStack natively so it appears seamlessly!
-                            setTimeout(() => {
-                               if (gridInstance.current) {
-                                  addWidgetToGrid(item);
-                                  setTimeout(() => saveGridState(), 100);
-                               }
-                            }, 10);
+
+                            if (gridInstance.current && !document.querySelector(`.grid-stack [gs-id="${restoreId}"]`)) {
+                              addWidgetToGrid(item);
+                              debouncedSaveGridState(100);
+                            }
                           }}
                           className="px-3 py-1.5 text-xs font-medium bg-blue-500/10 text-blue-400 hover:bg-blue-500/20 rounded-lg transition-colors"
                         >
