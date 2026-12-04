@@ -979,10 +979,9 @@ app.post("/api/scrape-metadata", async (req: any, res) => {
     hdIcons.unshift(...verifiedMatches);
   }
 
-  // Also include domain services (Unavatar, FaviconKit 144px, Google Favicon V2 and icon.horse) for actual domain
+  // Also include domain services (Unavatar, Google Favicon V2 and icon.horse) for actual domain
   if (actualDomain) {
     hdIcons.push(`https://unavatar.io/${actualDomain}?fallback=false`);
-    hdIcons.push(`https://api.faviconkit.com/${actualDomain}/144`);
     hdIcons.push(`https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${actualDomain}&size=128`);
     hdIcons.push(`https://icon.horse/icon/${actualDomain}`);
   }

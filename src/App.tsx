@@ -85,7 +85,6 @@ export const getIconQualityScore = (ico: string): number => {
   if ((ico.includes('logo') || ico.includes('apple-touch-icon') || ico.includes('brand') || ico.includes('twimg.com')) && !ico.toLowerCase().endsWith('.ico')) return 80;
   if ((ico.includes('wikimedia.org') || ico.includes('wikipedia.org')) && !isJunkWikiIcon(ico)) return 75;
   if (ico.includes('unavatar.io')) return 60;
-  if (ico.includes('faviconkit.com')) return 55;
   if (ico.includes('icon.horse')) return 40;
   if (ico.includes('gstatic.com/faviconV2')) return 30;
   if (isMonochromeOrBlackIcon(ico)) return 10;
@@ -148,11 +147,7 @@ export const pickBestColouredIcon = (icons: string[], url?: string): string => {
     const unavatar = coloured.find(i => i.includes('unavatar.io'));
     if (unavatar) return unavatar;
 
-    // 8. FaviconKit 144px high-res
-    const faviconkit = coloured.find(i => i.includes('faviconkit.com'));
-    if (faviconkit) return faviconkit;
-
-    // 9. icon.horse domain icon
+    // 8. icon.horse domain icon
     const horse = coloured.find(i => i.includes('icon.horse'));
     if (horse) return horse;
 
@@ -794,6 +789,8 @@ export default function App() {
   const [searchedIcons, setSearchedIcons] = useState<string[]>([]);
   const [isSearchingIcons, setIsSearchingIcons] = useState(false);
   const [failedIconUrls, setFailedIconUrls] = useState<Set<string>>(new Set());
+  const verifiedBrandCacheRef = useRef<Map<string, string[]>>(new Map());
+  const scannedUrlCacheRef = useRef<Map<string, string[]>>(new Map());
 
   useEffect(() => {
     const term = quickIconSearch.trim();
@@ -826,14 +823,22 @@ export default function App() {
 
   const scanQuickIcons = async (targetUrl: string, searchQuery = '') => {
     if (!targetUrl && !searchQuery) return;
-    setContextMenu(prev => ({ ...prev, isScanning: true }));
+    setContextMenu(prev => ({ ...prev, isScanning: true, hasScanned: true }));
     try {
-      if (searchQuery.trim()) {
-        fetch(`/api/search-icons?q=${encodeURIComponent(searchQuery.trim())}`)
+      const effectiveQuery = searchQuery.trim() || (targetUrl ? getDomainBrand(targetUrl) : '');
+      if (effectiveQuery) {
+        fetch(`/api/search-icons?q=${encodeURIComponent(effectiveQuery)}`)
           .then(r => r.json())
           .then(data => {
             if (data && Array.isArray(data.icons) && data.icons.length > 0) {
-              setSearchedIcons(prev => [...new Set([...prev, ...data.icons])]);
+              if (searchQuery.trim()) {
+                setSearchedIcons(prev => [...new Set([...prev, ...data.icons])]);
+              } else {
+                setContextMenu(prev => ({
+                  ...prev,
+                  extraIcons: [...new Set([...(prev.extraIcons || []), ...data.icons])]
+                }));
+              }
             }
           })
           .catch(() => {});
@@ -843,45 +848,37 @@ export default function App() {
         const res = await apiFetch('/api/scrape-metadata', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: targetUrl, query: searchQuery })
+          body: JSON.stringify({ url: targetUrl, query: effectiveQuery })
         });
         const data = await res.json();
         if (data && Array.isArray(data.icons)) {
-          const hdScraped = data.icons.filter((i: string) => 
-            i && 
+          const hdScraped = data.icons.filter((i: string) =>
+            i &&
             i !== '/default-globe.svg' &&
             !i.includes('default-globe.svg') &&
-            !i.toLowerCase().endsWith('.ico') && 
-            !i.toLowerCase().includes('.ico?') && 
+            !i.includes('faviconkit.com') &&
+            !i.toLowerCase().endsWith('.ico') &&
+            !i.toLowerCase().includes('.ico?') &&
             !i.toLowerCase().includes('favicon.ico')
           );
-          setContextMenu(prev => {
-            const currentIcon = prev.shortcut?.iconUrl || '';
-            const bestScraped = pickBestColouredIcon(hdScraped, targetUrl);
-            const shouldAutoUpgrade = bestScraped && 
-              getIconQualityScore(bestScraped) > getIconQualityScore(currentIcon) &&
-              (currentIcon.includes('gstatic.com/faviconV2') || currentIcon.includes('default-globe.svg') || isMonochromeOrBlackIcon(currentIcon));
-            
-            if (shouldAutoUpgrade && prev.shortcut) {
-              updateShortcutDynamically(prev.shortcut.id, { iconUrl: bestScraped });
-            }
+          const mergedForCache = [...new Set([...(scannedUrlCacheRef.current.get(targetUrl) || []), ...hdScraped])];
+          scannedUrlCacheRef.current.set(targetUrl, mergedForCache);
 
-            return {
-              ...prev,
-              isScanning: false,
-              shortcut: shouldAutoUpgrade && prev.shortcut ? { ...prev.shortcut, iconUrl: bestScraped } : prev.shortcut,
-              extraIcons: [...new Set([...(prev.extraIcons || []), ...hdScraped])]
-            };
-          });
+          setContextMenu(prev => ({
+            ...prev,
+            isScanning: false,
+            hasScanned: true,
+            extraIcons: [...new Set([...(prev.extraIcons || []), ...hdScraped])]
+          }));
         } else {
-          setContextMenu(prev => ({ ...prev, isScanning: false }));
+          setContextMenu(prev => ({ ...prev, isScanning: false, hasScanned: true }));
         }
       } else {
-        setContextMenu(prev => ({ ...prev, isScanning: false }));
+        setContextMenu(prev => ({ ...prev, isScanning: false, hasScanned: true }));
       }
     } catch (e) {
       console.error("Failed to scan site for icons", e);
-      setContextMenu(prev => ({ ...prev, isScanning: false }));
+      setContextMenu(prev => ({ ...prev, isScanning: false, hasScanned: true }));
     }
   };
 
@@ -972,8 +969,10 @@ export default function App() {
     y: number;
     shortcut: ShortcutItem | null;
     extraIcons?: string[];
+    defaultBrandIcons?: string[];
+    hasScanned?: boolean;
     isScanning?: boolean;
-}>({ visible: false, x: 0, y: 0, shortcut: null, extraIcons: [], isScanning: false });
+  }>({ visible: false, x: 0, y: 0, shortcut: null, extraIcons: [], defaultBrandIcons: [], hasScanned: false, isScanning: false });
 
   
 
@@ -1578,21 +1577,41 @@ export default function App() {
               targetX = Math.max(10, e.clientX - menuWidth);
             }
 
+            const cachedScraped = found.url ? (scannedUrlCacheRef.current.get(found.url) || []) : [];
+            const brand = found.url ? getDomainBrand(found.url) : '';
+            const titleClean = (found.title || '').split(/[-|–|—|:•·]/)[0].trim();
+            const brandKey = (brand || titleClean || '').toLowerCase().trim();
+            const cachedBrandIcons = brandKey ? (verifiedBrandCacheRef.current.get(brandKey) || []) : [];
+
             setContextMenu({
               visible: true,
               x: targetX,
               y: Math.min(e.clientY, window.innerHeight - 520),
               shortcut: found,
-              extraIcons: [],
+              extraIcons: cachedScraped,
+              defaultBrandIcons: cachedBrandIcons,
+              hasScanned: false,
               isScanning: false
             });
             setQuickIconSearch('');
             setSearchedIcons([]);
-            setFailedIconUrls(new Set());
-            if (found.url && found.type !== 'container') {
-              const brand = getDomainBrand(found.url);
-              const titleClean = (found.title || '').split(/[-|–|—|:•·]/)[0].trim();
-              scanQuickIcons(found.url, brand || titleClean || '');
+
+            // Silent, instant local in-memory catalog check (no web scraping, no spinner) if not cached yet
+            if (found.url && found.type !== 'container' && brandKey.length >= 2 && !verifiedBrandCacheRef.current.has(brandKey)) {
+              fetch(`/api/search-icons?q=${encodeURIComponent(brandKey)}`)
+                .then(r => r.ok ? r.json() : null)
+                .then(data => {
+                  const verified = (data && Array.isArray(data.icons)) ? data.icons.slice(0, 6) : [];
+                  verifiedBrandCacheRef.current.set(brandKey, verified);
+                  if (verified.length > 0) {
+                    setContextMenu(prev =>
+                      prev.visible && prev.shortcut?.id === found.id
+                        ? { ...prev, defaultBrandIcons: verified }
+                        : prev
+                    );
+                  }
+                })
+                .catch(() => {});
             }
           }
         }
@@ -3428,69 +3447,79 @@ export default function App() {
                   // STRICT: Slugs must have length >= 3 to prevent single-letter collisions like 'c' matching Coinbase!
                   const slugs = [...new Set([slug1, slug2, slug3, slug4, slug5, slug6].filter(s => s && s.length >= 3))];
                   
+                  const currentIcon = (
+                    contextMenu.shortcut?.iconUrl &&
+                    contextMenu.shortcut.iconUrl !== '/default-globe.svg' &&
+                    !contextMenu.shortcut.iconUrl.includes('default-globe.svg')
+                  ) ? contextMenu.shortcut.iconUrl : '';
+
                   let candidateIcons: string[] = [];
 
                   if (quickIconSearch.trim()) {
                     // User is actively searching: Show verified searched icons
                     const term = quickIconSearch.trim().toLowerCase();
-                    const matchingExtra = (contextMenu.extraIcons || []).filter(ico => 
+                    const matchingExtra = (contextMenu.extraIcons || []).filter(ico =>
                       ico.toLowerCase().includes(term)
                     );
                     candidateIcons = [...new Set([...searchedIcons, ...matchingExtra])];
                   } else {
-                    // Default view: Show site scraped icons, and domain/slug icons (never default globe)
+                    // Default view: Curated, verified icons without blind 404 URL flooding
                     const defaults: string[] = [];
-                    if (contextMenu.extraIcons && contextMenu.extraIcons.length > 0) {
-                      defaults.push(...contextMenu.extraIcons);
+                    if (currentIcon) {
+                      defaults.push(currentIcon);
                     }
-                    if (contextMenu.shortcut?.iconUrl && 
-                        contextMenu.shortcut.iconUrl !== '/default-globe.svg' && 
-                        !contextMenu.shortcut.iconUrl.includes('default-globe.svg')) {
-                      defaults.push(contextMenu.shortcut.iconUrl);
+                    if (contextMenu.defaultBrandIcons && contextMenu.defaultBrandIcons.length > 0) {
+                      defaults.push(...contextMenu.defaultBrandIcons);
+                    }
+                    if (contextMenu.hasScanned && contextMenu.extraIcons && contextMenu.extraIcons.length > 0) {
+                      defaults.push(...contextMenu.extraIcons);
                     }
                     if (actualDomain) {
                       defaults.push(`https://unavatar.io/${actualDomain}?fallback=false`);
-                      defaults.push(`https://api.faviconkit.com/${actualDomain}/144`);
                       defaults.push(`https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${actualDomain}&size=128`);
                       defaults.push(`https://icon.horse/icon/${actualDomain}`);
                     }
                     if (domain && domain !== actualDomain) {
                       defaults.push(`https://unavatar.io/${domain}?fallback=false`);
-                      defaults.push(`https://api.faviconkit.com/${domain}/144`);
                       defaults.push(`https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${domain}&size=128`);
                       defaults.push(`https://icon.horse/icon/${domain}`);
                     }
-                    for (const s of slugs) {
-                      defaults.push(`https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/${s}.svg`);
-                      defaults.push(`https://cdn.jsdelivr.net/gh/selfhst/icons/svg/${s}.svg`);
-                      defaults.push(`https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/svg/${s}.svg`);
-                      defaults.push(`https://cdn.simpleicons.org/${s}`);
-                      defaults.push(`https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/${s}.png`);
-                      defaults.push(`https://cdn.jsdelivr.net/gh/selfhst/icons/png/${s}.png`);
-                      defaults.push(`https://cdn.jsdelivr.net/gh/walkxcode/dashboard-icons/png/${s}.png`);
-                      defaults.push(`https://cdn.simpleicons.org/${s}/white`);
-                      defaults.push(`https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/${s}.svg`);
+                    if (contextMenu.extraIcons && contextMenu.extraIcons.length > 0 && !contextMenu.hasScanned) {
+                      defaults.push(...contextMenu.extraIcons);
                     }
                     candidateIcons = defaults;
                   }
 
-                  // Strict filter: NEVER include default globe icon; exclude .ico files and URLs that failed to load
-                  const validRaw = [...new Set(candidateIcons)].filter(ico => 
+                  // Strict filter: NEVER include default globe icon, dead faviconkit, .ico files, or URLs that failed to load
+                  const validRaw = [...new Set(candidateIcons)].filter(ico =>
                     ico &&
                     ico !== '/default-globe.svg' &&
                     !ico.includes('default-globe.svg') &&
+                    !ico.includes('faviconkit.com') &&
                     !failedIconUrls.has(ico) &&
-                    !ico.toLowerCase().endsWith('.ico') && 
-                    !ico.toLowerCase().includes('.ico?') && 
+                    !ico.toLowerCase().endsWith('.ico') &&
+                    !ico.toLowerCase().includes('.ico?') &&
                     !ico.toLowerCase().includes('favicon.ico')
                   );
 
-                  // Always show HQ coloured and original logos first sorted by quality score; custom monochrome (black/white) variants at the end
+                  // Always show HQ coloured and original logos first sorted by quality score; custom monochrome variants at the end
                   const colouredOptions = validRaw.filter(ico => !isMonochromeOrBlackIcon(ico));
                   const sortedColoured = [...colouredOptions].sort((a, b) => getIconQualityScore(b) - getIconQualityScore(a));
                   const monoOptions = validRaw.filter(ico => isMonochromeOrBlackIcon(ico));
-                  const displayedIcons = [...sortedColoured, ...monoOptions];
-                  
+                  const rankedIcons = [...sortedColoured, ...monoOptions];
+
+                  // Ensure currently selected icon stays first in default view, and cap default view to 5 icons max!
+                  const isExpandedView = Boolean(quickIconSearch.trim() || contextMenu.hasScanned);
+                  let displayedIcons: string[];
+                  if (!isExpandedView) {
+                    const orderedDefault = currentIcon && rankedIcons.includes(currentIcon)
+                      ? [currentIcon, ...rankedIcons.filter(i => i !== currentIcon)]
+                      : rankedIcons;
+                    displayedIcons = orderedDefault.slice(0, 5);
+                  } else {
+                    displayedIcons = rankedIcons.slice(0, 24);
+                  }
+
                   return (
                     <div className="flex flex-col space-y-2 mt-3">
                        <div className="flex items-center justify-between">
@@ -3501,11 +3530,13 @@ export default function App() {
                            )}
                          </label>
                          <span className="text-[9px] text-neutral-500 font-medium">
-                           {contextMenu.isScanning || isSearchingIcons 
-                             ? 'Searching...' 
-                             : displayedIcons.length > 0 
-                               ? `${displayedIcons.length} HD Logos` 
-                               : '0 Logos'}
+                           {contextMenu.isScanning
+                             ? 'Scanning...'
+                             : isSearchingIcons
+                               ? 'Searching...'
+                               : displayedIcons.length > 0
+                                 ? `${displayedIcons.length} HD Logos`
+                                 : '0 Logos'}
                          </span>
                        </div>
 
