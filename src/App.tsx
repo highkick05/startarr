@@ -42,6 +42,20 @@ const PRESET_BACKGROUNDS = [
   { id: 'preset-matrix-code', name: 'Matrix Rain', url: '/backgrounds/matrix-code.jpg' },
 ];
 
+const escapeHtml = (str: string): string =>
+  str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const getIconBadgeStyle = (size: LayoutSize): string => {
+  const fontSize = size === 'small' ? '8.5px' : size === 'large' ? '12px' : '10px';
+  const pad = size === 'small' ? '1.5px 3.5px' : size === 'large' ? '2.5px 5.5px' : '2px 4.5px';
+  return `bottom: 2px; right: 2px; max-width: calc(100% - 4px); padding: ${pad}; font-size: ${fontSize}; line-height: 1.05; letter-spacing: 0.05em; font-family: 'Anton', Impact, 'Arial Black', sans-serif; background-color: #ffffff; color: #000000; border-radius: 4px; border: 1.5px solid rgba(0, 0, 0, 0.85); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);`;
+};
+
 export const isMonochromeOrBlackIcon = (url?: string): boolean => {
   if (!url) return false;
   const lower = url.toLowerCase();
@@ -503,6 +517,23 @@ export default function App() {
               }
             } else {
               if (busyIndicator) busyIndicator.remove();
+            }
+          }
+
+          // Handle bottom-right magazine title badge text live in-place
+          if (updates.badgeText !== undefined) {
+            const trimmedBadge = (item.badgeText || '').trim();
+            let badgeEl = imgWrapperEl.querySelector('.icon-badge') as HTMLElement | null;
+            if (trimmedBadge) {
+              if (!badgeEl) {
+                badgeEl = document.createElement('span');
+                badgeEl.className = 'icon-badge absolute z-20 uppercase truncate pointer-events-none select-none';
+                imgWrapperEl.appendChild(badgeEl);
+              }
+              badgeEl.setAttribute('style', getIconBadgeStyle(layoutSize));
+              badgeEl.textContent = trimmedBadge;
+            } else if (badgeEl) {
+              badgeEl.remove();
             }
           }
        }
@@ -1586,7 +1617,7 @@ export default function App() {
             setContextMenu({
               visible: true,
               x: targetX,
-              y: Math.min(e.clientY, window.innerHeight - 520),
+              y: Math.max(12, Math.min(e.clientY, window.innerHeight - 580)),
               shortcut: found,
               extraIcons: cachedScraped,
               defaultBrandIcons: cachedBrandIcons,
@@ -1948,6 +1979,11 @@ export default function App() {
         </div>
       ` : '';
 
+      const trimmedBadge = (item.badgeText || '').trim();
+      const badgeHtml = trimmedBadge
+        ? `<span class="icon-badge absolute z-20 uppercase truncate pointer-events-none select-none" style="${getIconBadgeStyle(layoutSize)}">${escapeHtml(trimmedBadge)}</span>`
+        : '';
+
       htmlContent = `
         <div class="grid-stack-item-content relative group flex flex-col items-center justify-center cursor-grab active:cursor-grabbing transition-transform duration-300 hover:scale-105 hover:bg-neutral-800/30 rounded-2xl"
              onclick="if(!this.parentElement.classList.contains('ui-draggable-dragging') && !this.parentElement.classList.contains('grid-stack-item-dragging')) window.open('${item.url}', '_blank')">
@@ -1957,6 +1993,7 @@ export default function App() {
               <div style="height: 100%; aspect-ratio: 1/1; ${item.iconBackground === 'white' ? 'background-color: white;' : item.iconBackground === 'black' ? 'background-color: black;' : ''}" class="relative flex items-center justify-center rounded-xl ${(item.iconBackground === 'white' || item.iconBackground === 'black') ? 'p-2' : ''} shadow-sm drop-shadow-md hover:drop-shadow-xl transition-all duration-300">
                 <img src="${iconUrl}" ${onloadAttr} ${onerrorAttr} alt="${item.title}" draggable="false" style="width: 100%; height: 100%; object-fit: contain; ${item.invertIcon ? 'filter: invert(1);' : ''}" class="rounded-lg" />
                 ${busyIndicatorHtml}
+                ${badgeHtml}
               </div>
             </div>
             <span style="${titleStyle}" class="font-medium text-neutral-300 truncate w-full text-center px-0.5 ${textMarginClass} tracking-wide drop-shadow-sm opacity-90 group-hover:opacity-100 transition-opacity">
@@ -3344,37 +3381,59 @@ export default function App() {
       {contextMenu.visible && contextMenu.shortcut && (
         <div 
           id="app-context-menu"
-          className="fixed z-[99999] bg-neutral-900 border border-neutral-800 rounded-xl shadow-2xl py-3 w-64 animate-in fade-in zoom-in duration-150 flex flex-col"
+          className="fixed z-[99999] bg-neutral-900 border border-neutral-800 rounded-xl shadow-2xl py-3 w-64 max-h-[calc(100vh-24px)] overflow-y-auto animate-in fade-in zoom-in duration-150 flex flex-col"
           style={{ top: contextMenu.y, left: contextMenu.x, zIndex: 999999 }}
           onMouseLeave={() => setContextMenu(prev => ({ ...prev, visible: false }))}
           onClick={(e) => e.stopPropagation()}
         >
           <div className="px-4 pb-3 mb-3 border-b border-neutral-800 flex items-center space-x-3">
-             <div className="w-8 h-8 rounded bg-neutral-800 flex items-center justify-center overflow-hidden shrink-0 shadow-inner">
+             <div className="relative w-8 h-8 rounded bg-neutral-800 flex items-center justify-center overflow-hidden shrink-0 shadow-inner">
                {contextMenu.shortcut.type === 'container' ? (
                  <LayoutGrid size={16} className="text-neutral-400" />
                ) : (
-                 <img 
-                      src={contextMenu.shortcut.iconUrl || getFaviconUrl(contextMenu.shortcut.url)} 
-                      style={{
-                        filter: contextMenu.shortcut.invertIcon ? 'invert(1)' : 'none',
-                        backgroundColor: contextMenu.shortcut.iconBackground === 'white' ? 'white' : contextMenu.shortcut.iconBackground === 'black' ? 'black' : 'transparent',
-                        padding: contextMenu.shortcut.iconBackground === 'white' || contextMenu.shortcut.iconBackground === 'black' ? '2px' : '0'
-                      }} 
-                      onLoad={(e) => {
-                        const target = e.currentTarget;
-                        if (target.naturalWidth > 0 && target.naturalWidth <= 1 && target.naturalHeight <= 1) {
+                 <>
+                   <img 
+                        src={contextMenu.shortcut.iconUrl || getFaviconUrl(contextMenu.shortcut.url)} 
+                        style={{
+                          filter: contextMenu.shortcut.invertIcon ? 'invert(1)' : 'none',
+                          backgroundColor: contextMenu.shortcut.iconBackground === 'white' ? 'white' : contextMenu.shortcut.iconBackground === 'black' ? 'black' : 'transparent',
+                          padding: contextMenu.shortcut.iconBackground === 'white' || contextMenu.shortcut.iconBackground === 'black' ? '2px' : '0'
+                        }} 
+                        onLoad={(e) => {
+                          const target = e.currentTarget;
+                          if (target.naturalWidth > 0 && target.naturalWidth <= 1 && target.naturalHeight <= 1) {
+                            target.onerror = null;
+                            target.src = '/default-globe.svg';
+                          }
+                        }}
+                        onError={(e) => { 
+                          const target = e.currentTarget;
                           target.onerror = null;
                           target.src = '/default-globe.svg';
-                        }
-                      }}
-                      onError={(e) => { 
-                        const target = e.currentTarget;
-                        target.onerror = null;
-                        target.src = '/default-globe.svg';
-                      }}
-                      className="w-full h-full object-cover" 
+                        }}
+                        className="w-full h-full object-cover" 
                    />
+                   {(contextMenu.shortcut.badgeText || '').trim() && (
+                     <span
+                       className="absolute bottom-0 right-0 z-10 uppercase truncate pointer-events-none select-none"
+                       style={{
+                         maxWidth: 'calc(100% - 2px)',
+                         padding: '0.5px 2.5px',
+                         fontSize: '7px',
+                         lineHeight: 1.05,
+                         letterSpacing: '0.04em',
+                         fontFamily: "'Anton', Impact, 'Arial Black', sans-serif",
+                         backgroundColor: '#ffffff',
+                         color: '#000000',
+                         borderRadius: '2px',
+                         border: '1px solid rgba(0,0,0,0.85)',
+                         boxShadow: '0 1px 3px rgba(0,0,0,0.65)'
+                       }}
+                     >
+                       {(contextMenu.shortcut.badgeText || '').trim()}
+                     </span>
+                   )}
+                 </>
                )}
              </div>
              <span className="text-sm font-semibold text-neutral-200 truncate">{contextMenu.shortcut.title || 'Unknown'}</span>
@@ -3676,6 +3735,40 @@ export default function App() {
                           {bg === 'transparent' ? 'None' : bg}
                         </button>
                       ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col space-y-1 pt-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[10px] font-bold text-neutral-500 uppercase tracking-wider">Icon Badge</label>
+                      <span className="text-[9px] text-neutral-500">Bottom-Right</span>
+                    </div>
+                    <div className="relative flex items-center">
+                      <input
+                        type="text"
+                        maxLength={10}
+                        placeholder="e.g. DEV, STAGE, V2"
+                        value={contextMenu.shortcut.badgeText || ''}
+                        onChange={e => {
+                          const newVal = e.target.value;
+                          setContextMenu(prev => ({ ...prev, shortcut: { ...prev.shortcut!, badgeText: newVal } }));
+                          updateShortcutDynamically(contextMenu.shortcut!.id, { badgeText: newVal });
+                        }}
+                        className="w-full bg-neutral-950/50 border border-neutral-800 rounded-lg pl-2.5 pr-7 py-1.5 text-xs text-neutral-200 uppercase placeholder:normal-case placeholder-neutral-600 focus:outline-none focus:border-blue-500/50 transition-colors"
+                      />
+                      {contextMenu.shortcut.badgeText && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setContextMenu(prev => ({ ...prev, shortcut: { ...prev.shortcut!, badgeText: '' } }));
+                            updateShortcutDynamically(contextMenu.shortcut!.id, { badgeText: '' });
+                          }}
+                          className="absolute right-2 text-neutral-500 hover:text-neutral-300 transition-colors"
+                          title="Clear badge"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

@@ -7,6 +7,7 @@ export interface ShortcutItem {
   iconUrl?: string;
   invertIcon?: boolean;
   iconBackground?: 'transparent' | 'white' | 'black';
+  badgeText?: string;
   isLoading?: boolean;
   x?: number;
   y?: number;
