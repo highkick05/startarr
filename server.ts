@@ -2,6 +2,7 @@ import express from "express";
 import http from "http";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import multer from "multer";
 import { v4 as uuidv4 } from "uuid";
 import { createServer as createViteServer } from "vite";
@@ -15,8 +16,12 @@ import cookieParser from "cookie-parser";
 import compression from "compression";
 
 const app = express();
+app.set("trust proxy", 1);
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-const JWT_SECRET = process.env.JWT_SECRET || "super_secret_jwt_key_12345";
+const JWT_SECRET =
+  process.env.JWT_SECRET && process.env.JWT_SECRET.trim()
+    ? process.env.JWT_SECRET.trim()
+    : crypto.randomBytes(32).toString("hex");
 
 const UPLOADS_DIR = path.join(process.cwd(), "uploads");
 if (!fs.existsSync(UPLOADS_DIR)) {
@@ -379,77 +384,156 @@ const storage = multer.diskStorage({
 });
 const upload = multer({ storage, limits: { fileSize: 250 * 1024 * 1024 } });
 
-// Auth Middleware
+const SESSION_MAX_AGE_SEC = 7 * 24 * 3600;
+
+function setSessionCookie(res: express.Response, token: string) {
+  res.setHeader(
+    "Set-Cookie",
+    `token=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${SESSION_MAX_AGE_SEC}`
+  );
+}
+
+function clearSessionCookie(res: express.Response) {
+  res.setHeader("Set-Cookie", [
+    "token=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0",
+    "token=; HttpOnly; Path=/; Max-Age=0"
+  ]);
+}
+
+function isValidCookieMutationOrigin(req: express.Request): boolean {
+  if (req.headers["x-requested-with"] === "XMLHttpRequest") {
+    return true;
+  }
+  const originHeader = req.headers.origin;
+  if (!originHeader) return false;
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    const expectedHost = String(req.headers["x-forwarded-host"] || req.headers.host || "")
+      .split(",")[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+// Strict Auth Middleware — always requires a valid signed token for an existing user
 async function requireAuth(req: any, res: any, next: any) {
-  const token = req.cookies?.token || req.headers.authorization?.replace(/^Bearer\s+/i, '');
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET) as any;
-      req.userId = decoded.userId;
-      return next();
-    } catch (err) {
-      // Invalid/expired token, fallback below
-    }
+  const bearerHeader = req.headers.authorization;
+  const bearerToken =
+    typeof bearerHeader === "string" && /^Bearer\s+/i.test(bearerHeader)
+      ? bearerHeader.replace(/^Bearer\s+/i, "").trim()
+      : "";
+  const cookieToken = typeof req.cookies?.token === "string" ? req.cookies.token.trim() : "";
+
+  const isStateChanging = ["POST", "PUT", "PATCH", "DELETE"].includes(String(req.method || "").toUpperCase());
+  if (!bearerToken && cookieToken && isStateChanging && !isValidCookieMutationOrigin(req)) {
+    return res.status(403).json({ error: "Invalid request origin" });
   }
 
-  // Fallback for preview / iframe environments with 3rd-party cookie blocking
+  const candidateTokens = [bearerToken, cookieToken].filter(Boolean);
+  if (candidateTokens.length === 0) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
   const db = await getDb();
-  const defaultUser = await db.get("SELECT id FROM users ORDER BY id ASC LIMIT 1");
-  if (defaultUser) {
-    req.userId = defaultUser.id;
-    return next();
+  for (const candidate of candidateTokens) {
+    try {
+      const decoded = jwt.verify(candidate, JWT_SECRET) as any;
+      if (decoded && decoded.userId !== undefined && decoded.userId !== null) {
+        const existingUser = await db.get("SELECT id FROM users WHERE id = ?", [decoded.userId]);
+        if (existingUser) {
+          req.userId = existingUser.id;
+          return next();
+        }
+      }
+    } catch {
+      // Try next token source if present
+    }
   }
 
   return res.status(401).json({ error: "Unauthorized" });
 }
 
+// Public auth status check so login screen can default to Create Account on brand-new installs
+app.get("/api/auth/status", async (_req, res) => {
+  try {
+    const db = await getDb();
+    const row = await db.get("SELECT COUNT(*) as cnt FROM users");
+    const count = Number(row?.cnt || 0);
+    res.json({ hasUsers: count > 0 });
+  } catch {
+    res.json({ hasUsers: true });
+  }
+});
+
 // Auth Routes
 app.post("/api/auth/register", async (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !password) return res.status(400).json({ error: "Missing fields" });
-  
+  const rawUsername = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!rawUsername || !password) return res.status(400).json({ error: "Username and password are required" });
+  if (password.length < 4) return res.status(400).json({ error: "Password must be at least 4 characters" });
+
   const db = await getDb();
   try {
     const hash = await bcrypt.hash(password, 10);
-    const result = await db.run("INSERT INTO users (username, password_hash) VALUES (?, ?)", [username, hash]);
+    const result = await db.run("INSERT INTO users (username, password_hash) VALUES (?, ?)", [rawUsername, hash]);
     const userId = result.lastID;
-    
-    // Default settings
+
+    // Default settings for new user profile
     await db.run(
-      "INSERT INTO settings (user_id, active_background, tint_color, tint_opacity, ui_opacity, ui_blur, layout_size, shortcuts_json, show_recycle_bin, recycle_bin_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", 
+      "INSERT INTO settings (user_id, active_background, tint_color, tint_opacity, ui_opacity, ui_blur, layout_size, shortcuts_json, show_recycle_bin, recycle_bin_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       [userId, "/default-background.jpg", "#000000", 40, 50, 16, "medium", "[]", 0, "[]"]
     );
-    
-    const token = jwt.sign({ userId }, JWT_SECRET, { expiresIn: '7d' });
-    res.cookie('token', token, { httpOnly: true, maxAge: 7*24*3600*1000, sameSite: 'none', secure: true }).json({ success: true, token, user: { id: userId, username } });
+
+    const token = jwt.sign({ userId }, JWT_SECRET, { expiresIn: "7d" });
+    setSessionCookie(res, token);
+    res.json({ success: true, token, user: { id: userId, username: rawUsername } });
   } catch (err: any) {
     console.error("Register Error:", err);
-    res.status(400).json({ error: "Username might be taken", details: err.message });
+    res.status(400).json({ error: "Username is already taken" });
   }
 });
 
 app.post("/api/auth/login", async (req, res) => {
-  const { username, password } = req.body;
+  const rawUsername = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!rawUsername || !password) {
+    return res.status(400).json({ error: "Username and password are required" });
+  }
+
   const db = await getDb();
-  const user = await db.get("SELECT * FROM users WHERE username = ?", [username]);
-  
-  if (!user) { console.error("Login: User not found"); return res.status(401).json({ error: "Invalid credentials" }); }
-  
+  const user = await db.get("SELECT * FROM users WHERE username = ? COLLATE NOCASE", [rawUsername]);
+
+  if (!user) {
+    return res.status(401).json({ error: "Invalid username or password" });
+  }
+
   const match = await bcrypt.compare(password, user.password_hash);
-  if (!match) { console.error("Login: Password mismatch"); return res.status(401).json({ error: "Invalid credentials" }); }
-  
-  const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: '7d' });
-  res.cookie('token', token, { httpOnly: true, maxAge: 7*24*3600*1000, sameSite: 'none', secure: true }).json({ success: true, token, user: { id: user.id, username: user.username } });
+  if (!match) {
+    return res.status(401).json({ error: "Invalid username or password" });
+  }
+
+  const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "7d" });
+  setSessionCookie(res, token);
+  res.json({ success: true, token, user: { id: user.id, username: user.username } });
 });
 
-app.post("/api/auth/logout", (req, res) => {
-  res.clearCookie('token', { sameSite: 'none', secure: true }).json({ success: true });
+app.post("/api/auth/logout", (_req, res) => {
+  clearSessionCookie(res);
+  res.json({ success: true });
 });
 
 app.get("/api/auth/me", requireAuth, async (req: any, res) => {
   const db = await getDb();
   const user = await db.get("SELECT id, username FROM users WHERE id = ?", [req.userId]);
-  const token = jwt.sign({ userId: req.userId }, JWT_SECRET, { expiresIn: '7d' });
+  if (!user) {
+    clearSessionCookie(res);
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: "7d" });
+  setSessionCookie(res, token);
   res.json({ user, token });
 });
 
@@ -567,6 +651,50 @@ app.post("/api/backup/restore", requireAuth, async (req: any, res) => {
       if (updates.length > 0) {
         values.push(req.userId);
         await db.run(`UPDATE settings SET ${updates.join(', ')} WHERE user_id = ?`, values);
+      }
+    }
+
+    // Restore uploaded backgrounds metadata belonging to profile if present on disk
+    if (Array.isArray(payload.backgrounds)) {
+      const uploadsBase = path.resolve(UPLOADS_DIR);
+      for (const bg of payload.backgrounds) {
+        if (!bg || typeof bg.id !== "string") continue;
+        const safeId = path.basename(bg.id);
+        const resolvedBg = path.resolve(UPLOADS_DIR, safeId);
+        if (!resolvedBg.startsWith(uploadsBase + path.sep) || !fs.existsSync(resolvedBg)) continue;
+        const existingBg = await db.get("SELECT id FROM backgrounds WHERE id = ? AND user_id = ?", [safeId, req.userId]);
+        if (!existingBg) {
+          await db.run(
+            "INSERT OR IGNORE INTO backgrounds (id, user_id, url, type, original_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [safeId, req.userId, bg.url || `/uploads/${safeId}`, bg.type || "image", bg.original_name || safeId, Number(bg.created_at) || Date.now()]
+          );
+        }
+      }
+    }
+
+    // Restore SSH connection profiles belonging to user
+    if (Array.isArray(payload.sshProfiles)) {
+      for (const prof of payload.sshProfiles) {
+        if (!prof || !prof.name || !prof.host || !prof.username) continue;
+        const profId = typeof prof.id === "string" && prof.id.trim() ? prof.id.trim() : uuidv4();
+        const existingProf = await db.get("SELECT id FROM ssh_profiles WHERE id = ? AND user_id = ?", [profId, req.userId]);
+        if (!existingProf) {
+          await db.run(
+            "INSERT OR IGNORE INTO ssh_profiles (id, user_id, name, host, port, username, auth_type, private_key, passphrase, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+              profId,
+              req.userId,
+              String(prof.name),
+              String(prof.host),
+              Number(prof.port) || 22,
+              String(prof.username),
+              String(prof.auth_type || prof.authType || "password"),
+              String(prof.private_key || prof.privateKey || ""),
+              String(prof.passphrase || ""),
+              Number(prof.created_at || prof.createdAt) || Date.now()
+            ]
+          );
+        }
       }
     }
 
@@ -819,11 +947,36 @@ function extractIconsFromHtml(html: string, baseUrl: URL, query = ''): string[] 
   });
 }
 
-app.post("/api/scrape-metadata", async (req: any, res) => {
-  const { url, query } = req.body;
-  if (!url) return res.status(400).json({ error: "URL is required" });
+function isBlockedOutboundHost(hostname: string): boolean {
+  const h = (hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (
+    h === "localhost" ||
+    h === "0.0.0.0" ||
+    h === "::1" ||
+    h === "metadata.google.internal" ||
+    h.endsWith(".internal") ||
+    h.endsWith(".local")
+  ) {
+    return true;
+  }
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) {
+    return true;
+  }
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) {
+    return true;
+  }
+  if (/^(fc|fd|fe80):/i.test(h)) {
+    return true;
+  }
+  return false;
+}
 
-  let targetUrl = (url || '').trim();
+app.post("/api/scrape-metadata", requireAuth, async (req: any, res) => {
+  const { url, query } = req.body;
+  if (!url || typeof url !== "string") return res.status(400).json({ error: "URL is required" });
+
+  let targetUrl = url.trim();
   if (!targetUrl.startsWith('http')) targetUrl = 'https://' + targetUrl;
 
   const actualDomain = getActualDomain(targetUrl);
@@ -834,19 +987,28 @@ app.post("/api/scrape-metadata", async (req: any, res) => {
   let baseUrl: URL;
   try {
     baseUrl = new URL(targetUrl);
+    if (!["http:", "https:"].includes(baseUrl.protocol)) {
+      return res.status(400).json({ error: "Invalid URL protocol" });
+    }
   } catch {
     return res.status(400).json({ error: "Invalid URL" });
   }
 
   const fetchAndScrape = async (fetchUrl: string) => {
     try {
-      const response = await fetch(fetchUrl, {
+      const parsedTarget = new URL(fetchUrl);
+      if (!["http:", "https:"].includes(parsedTarget.protocol) || isBlockedOutboundHost(parsedTarget.hostname)) {
+        return null;
+      }
+      const response = await fetch(parsedTarget.href, {
+        redirect: 'follow',
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
         signal: AbortSignal.timeout(4500)
       });
       if (!response.ok) return null;
-      const html = await response.text();
       const currentUrl = new URL(response.url);
+      if (isBlockedOutboundHost(currentUrl.hostname)) return null;
+      const html = await response.text();
 
       let title = '';
       const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
@@ -863,7 +1025,7 @@ app.post("/api/scrape-metadata", async (req: any, res) => {
     }
   };
 
-  // 1. Try fetching target URL
+  // 1. Try fetching target URL (skipped automatically if LAN/private IP, while still resolving local catalog icons below)
   const targetResult = await fetchAndScrape(targetUrl);
   if (targetResult) {
     if (targetResult.title) pageTitle = targetResult.title;
@@ -909,9 +1071,9 @@ app.post("/api/scrape-metadata", async (req: any, res) => {
       } catch {}
     }));
 
-    // Common logo paths on the actual domain
-    const probeDomains = [actualDomain, `www.${actualDomain}`];
-    if (isSubdomain && baseUrl.hostname) {
+    // Common logo paths on the actual domain (public hosts only)
+    const probeDomains = [actualDomain, `www.${actualDomain}`].filter(d => !isBlockedOutboundHost(d));
+    if (isSubdomain && baseUrl.hostname && !isBlockedOutboundHost(baseUrl.hostname)) {
       probeDomains.push(baseUrl.hostname);
     }
 
@@ -1069,7 +1231,7 @@ app.post("/api/scrape-metadata", async (req: any, res) => {
 });
 
 // Real-time verified icon catalog search endpoint
-app.get("/api/search-icons", (req: any, res) => {
+app.get("/api/search-icons", requireAuth, (req: any, res) => {
   const query = (req.query.q || "").toString();
   const exactOnly = req.query.exact === '1' || req.query.exact === 'true';
   const icons = searchVerifiedIcons(query, 50, exactOnly);
@@ -1078,7 +1240,7 @@ app.get("/api/search-icons", (req: any, res) => {
 
 
 // Real-time web search via DuckDuckGo HTML
-app.get("/api/search", async (req: any, res) => {
+app.get("/api/search", requireAuth, async (req: any, res) => {
   const query = req.query.q;
   if (!query) return res.json({ results: [] });
   try {
@@ -1135,16 +1297,21 @@ app.post("/api/backgrounds", requireAuth, upload.single("file"), async (req: any
 });
 
 app.delete("/api/backgrounds/:id", requireAuth, async (req: any, res) => {
-  const { id } = req.params;
+  const rawId = typeof req.params.id === "string" ? req.params.id : "";
+  const safeId = path.basename(rawId);
+  if (!safeId || safeId !== rawId) {
+    return res.status(400).json({ error: "Invalid background ID" });
+  }
   const db = await getDb();
-  const bg = await db.get("SELECT * FROM backgrounds WHERE id = ? AND user_id = ?", [id, req.userId]);
-  
+  const bg = await db.get("SELECT * FROM backgrounds WHERE id = ? AND user_id = ?", [safeId, req.userId]);
+
   if (bg) {
-    const filePath = path.join(UPLOADS_DIR, bg.id);
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
+    const uploadsBase = path.resolve(UPLOADS_DIR);
+    const resolvedFile = path.resolve(UPLOADS_DIR, path.basename(String(bg.id)));
+    if (resolvedFile.startsWith(uploadsBase + path.sep) && fs.existsSync(resolvedFile)) {
+      fs.unlinkSync(resolvedFile);
     }
-    await db.run("DELETE FROM backgrounds WHERE id = ?", [id]);
+    await db.run("DELETE FROM backgrounds WHERE id = ? AND user_id = ?", [safeId, req.userId]);
     res.json({ success: true });
   } else {
     res.status(404).json({ error: "Not found" });
@@ -1214,6 +1381,7 @@ const wss = new WebSocketServer({ noServer: true });
 wss.on("connection", (ws: WebSocket, req: any) => {
   let sshClient: SshClient | null = null;
   let sshStream: any = null;
+  let authenticatedUserId: number | null = req.userId || null;
 
   const send = (obj: any) => {
     if (ws.readyState === WebSocket.OPEN) {
@@ -1235,6 +1403,23 @@ wss.on("connection", (ws: WebSocket, req: any) => {
       const msg = JSON.parse(msgStr.toString());
       if (msg.action === "ping") {
         send({ type: "pong", time: Date.now() });
+        return;
+      }
+
+      if (!authenticatedUserId && typeof msg.authToken === "string" && msg.authToken.trim()) {
+        try {
+          const decoded = jwt.verify(msg.authToken.trim(), JWT_SECRET) as any;
+          if (decoded && decoded.userId) {
+            const db = await getDb();
+            const existing = await db.get("SELECT id FROM users WHERE id = ?", [decoded.userId]);
+            if (existing) authenticatedUserId = existing.id;
+          }
+        } catch {}
+      }
+
+      if (!authenticatedUserId) {
+        send({ type: "error", message: "Unauthorized session. Please sign in again." });
+        ws.close();
         return;
       }
 
@@ -1346,10 +1531,39 @@ wss.on("connection", (ws: WebSocket, req: any) => {
   });
 });
 
-httpServer.on("upgrade", (request, socket, head) => {
+function extractCookieValue(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader) return "";
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) {
+      try {
+        return decodeURIComponent(rest.join("="));
+      } catch {
+        return rest.join("=");
+      }
+    }
+  }
+  return "";
+}
+
+httpServer.on("upgrade", async (request, socket, head) => {
   try {
     const url = new URL(request.url || "", `http://${request.headers.host}`);
     if (url.pathname === "/api/terminal/ws") {
+      const cookieToken = extractCookieValue(request.headers.cookie, "token");
+      if (cookieToken) {
+        try {
+          const decoded = jwt.verify(cookieToken, JWT_SECRET) as any;
+          if (decoded && decoded.userId) {
+            const db = await getDb();
+            const existing = await db.get("SELECT id FROM users WHERE id = ?", [decoded.userId]);
+            if (existing) {
+              (request as any).userId = existing.id;
+            }
+          }
+        } catch {}
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit("connection", ws, request);
       });

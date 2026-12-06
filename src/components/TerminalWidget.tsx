@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { ShortcutItem, SshProfile } from '../types';
 import { apiFetch } from '../App';
+import { getAuthToken } from '../Auth';
 
 interface TerminalTab {
   id: string;
@@ -285,6 +286,7 @@ export const TerminalWidget: React.FC<TerminalWidgetProps> = ({
 
       ws.send(JSON.stringify({
         action: 'connect',
+        authToken: getAuthToken() || undefined,
         host: conn.host,
         port: conn.port,
         username: conn.username,
@@ -573,7 +575,7 @@ export const TerminalWidget: React.FC<TerminalWidgetProps> = ({
   const handleDeleteProfile = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      const res = await fetch(`/api/ssh/profiles/${id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/ssh/profiles/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setProfiles(prev => prev.filter(p => p.id !== id));
       }

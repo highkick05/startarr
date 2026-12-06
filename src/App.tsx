@@ -4,7 +4,7 @@ import { GridStack } from 'gridstack';
 import 'gridstack/dist/gridstack.min.css';
 import { Plus, X, Link2, Loader2, LayoutGrid, Search, Globe, Settings, Trash2, Image as ImageIcon, Video as VideoIcon, Upload, Trash, LogOut, User, ArrowRight, Sparkles, Check, RefreshCw, Terminal as TerminalIcon, Sliders, Download, FileUp, AlertCircle, HardDrive } from 'lucide-react';
 import { ShortcutItem } from './types';
-import { AuthContext } from './Auth.tsx';
+import { AuthContext, getAuthToken, registerBeforeLogoutFlush } from './Auth.tsx';
 import { StartarrLogo } from './components/StartarrLogo';
 import { getActualDomain, getDomainBrand, getSubdomainAppSlug, isRegionalCountryDomain, isLocalOrSelfHostedHost } from './utils/domain';
 
@@ -297,8 +297,11 @@ export const pickBestColouredIcon = (icons: string[], url?: string): string => {
 };
 
 export const apiFetch = (url: string, options: RequestInit = {}) => {
-  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('auth_token') : null;
+  const token = getAuthToken();
   const headers = new Headers(options.headers || {});
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
@@ -310,15 +313,25 @@ export const apiFetch = (url: string, options: RequestInit = {}) => {
 };
 
 export default function App() {
-  const { user, logout } = React.useContext(AuthContext);
+  const { user, logout, reloadProfile } = React.useContext(AuthContext);
   const [dataLoaded, setDataLoaded] = useState(false);
+
+  const isSameCachedUser = useMemo(() => {
+    try {
+      return Boolean(user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id));
+    } catch {
+      return false;
+    }
+  }, [user?.id]);
 
   const [backgrounds, setBackgrounds] = useState<any[]>([]);
   const [activeBackground, setActiveBackground] = useState<string>(() => {
     try {
-      const saved = localStorage.getItem('activeBackground');
-      if (saved && saved !== 'undefined' && saved !== 'null') {
-        return saved;
+      if (user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id)) {
+        const saved = localStorage.getItem('activeBackground');
+        if (saved && saved !== 'undefined' && saved !== 'null') {
+          return saved;
+        }
       }
     } catch (e) {}
     return '';
@@ -326,32 +339,40 @@ export default function App() {
   
   const [tintColor, setTintColor] = useState<string>(() => {
     try {
-      const saved = localStorage.getItem('tintColor');
-      if (saved) return saved;
+      if (user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id)) {
+        const saved = localStorage.getItem('tintColor');
+        if (saved) return saved;
+      }
     } catch (e) {}
     return '#000000';
   });
 
   const [tintOpacity, setTintOpacity] = useState<number>(() => {
     try {
-      const saved = localStorage.getItem('tintOpacity');
-      if (saved !== null && saved !== undefined && saved !== '') return Number(saved);
+      if (user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id)) {
+        const saved = localStorage.getItem('tintOpacity');
+        if (saved !== null && saved !== undefined && saved !== '') return Number(saved);
+      }
     } catch (e) {}
     return 40;
   });
 
   const [uiOpacity, setUiOpacity] = useState<number>(() => {
     try {
-      const saved = localStorage.getItem('uiOpacity');
-      if (saved !== null && saved !== undefined && saved !== '') return Number(saved);
+      if (user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id)) {
+        const saved = localStorage.getItem('uiOpacity');
+        if (saved !== null && saved !== undefined && saved !== '') return Number(saved);
+      }
     } catch (e) {}
     return 50;
   });
 
   const [uiBlur, setUiBlur] = useState<number>(() => {
     try {
-      const saved = localStorage.getItem('uiBlur');
-      if (saved !== null && saved !== undefined && saved !== '') return Number(saved);
+      if (user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id)) {
+        const saved = localStorage.getItem('uiBlur');
+        if (saved !== null && saved !== undefined && saved !== '') return Number(saved);
+      }
     } catch (e) {}
     return 16;
   });
@@ -396,13 +417,19 @@ export default function App() {
 
   const [layoutSize, setLayoutSize] = useState<LayoutSize>(() => {
     try {
-      const saved = localStorage.getItem('layoutSize');
-      if (saved === 'small' || saved === 'medium' || saved === 'large') {
-        return saved;
+      if (user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id)) {
+        const saved = localStorage.getItem('layoutSize');
+        if (saved === 'small' || saved === 'medium' || saved === 'large') {
+          return saved;
+        }
       }
     } catch (e) {}
     return 'medium';
   });
+  const layoutSizeRef = useRef<LayoutSize>(layoutSize);
+  useEffect(() => {
+    layoutSizeRef.current = layoutSize;
+  }, [layoutSize]);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -473,11 +500,19 @@ export default function App() {
   };
 
   const [shortcuts, setShortcuts] = useState<ShortcutItem[]>(() => {
-    const saved = localStorage.getItem('shortcuts');
+    const saved = isSameCachedUser
+      ? (() => {
+          try {
+            return localStorage.getItem('shortcuts');
+          } catch {
+            return null;
+          }
+        })()
+      : null;
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (parsed && Array.isArray(parsed) && parsed.length > 0) {
+        if (parsed && Array.isArray(parsed)) {
           const sanitized: any[] = [];
           parsed.forEach((p: any) => {
             if (!p) return;
@@ -509,11 +544,7 @@ export default function App() {
         console.error('Failed to parse shortcuts', e);
       }
     }
-    return [
-      { id: '1', title: 'Google', url: 'https://google.com', x: 0, y: 0, w: 1, h: 8, type: 'app' },
-      { id: '2', title: 'GitHub', url: 'https://github.com', x: 1, y: 0, w: 1, h: 8, type: 'app' },
-      { id: '3', title: 'YouTube', url: 'https://youtube.com', x: 2, y: 0, w: 1, h: 8, type: 'app' }
-    ];
+    return [];
   });
 
   const shortcutsRef = useRef<ShortcutItem[]>(shortcuts);
@@ -672,15 +703,22 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (user?.id !== undefined) {
+      try {
+        localStorage.setItem('cache_user_id', String(user.id));
+      } catch (e) {}
+    }
+
     apiFetch('/api/settings')
       .then(res => res.ok ? res.json() : null)
       .then(settings => {
         let layoutWillRemount = false;
         if (settings) {
           if (settings.layout_size) {
-            if (settings.layout_size !== localStorage.getItem('layoutSize')) {
+            if (settings.layout_size !== layoutSizeRef.current) {
               layoutWillRemount = true;
             }
+            layoutSizeRef.current = settings.layout_size;
             setLayoutSize(settings.layout_size);
             try { localStorage.setItem('layoutSize', settings.layout_size); } catch (e) {}
           }
@@ -715,9 +753,10 @@ export default function App() {
           }
           if (settings.show_recycle_bin !== undefined) {
             const nextShowRb = !!settings.show_recycle_bin;
-            if (String(nextShowRb) !== localStorage.getItem('showRecycleBin')) {
+            if (nextShowRb !== showRecycleBinRef.current) {
               layoutWillRemount = true;
             }
+            showRecycleBinRef.current = nextShowRb;
             setShowRecycleBin(nextShowRb);
             try { localStorage.setItem('showRecycleBin', String(nextShowRb)); } catch (e) {}
           }
@@ -731,10 +770,10 @@ export default function App() {
              } catch(e) {}
           }
         }
-        if (settings && settings.shortcuts_json) {
+        if (settings && settings.shortcuts_json !== undefined && settings.shortcuts_json !== null) {
           try {
             const parsed = JSON.parse(settings.shortcuts_json);
-            if (parsed && Array.isArray(parsed) && parsed.length > 0) {
+            if (parsed && Array.isArray(parsed)) {
               // Un-nest any containers or widgets that may have accidentally been dropped inside another container's children
               const sanitized: any[] = [];
               parsed.forEach((p: any) => {
@@ -771,17 +810,21 @@ export default function App() {
               }));
 
               const dbShortcutsStr = JSON.stringify(sanitizedClean);
-              const localShortcutsStr = localStorage.getItem('shortcuts');
-              if (dbShortcutsStr !== localShortcutsStr) {
-                try {
-                  localStorage.setItem('shortcuts', dbShortcutsStr);
-                } catch (e) {}
-                deletedIdsRef.current.clear();
-                shortcutsRef.current = sanitizedClean;
-                setShortcuts(sanitizedClean);
-                if (!layoutWillRemount) {
-                  syncGridFromShortcutsRef.current(sanitizedClean);
-                }
+              const currentRefStr = JSON.stringify(shortcutsRef.current);
+              const localShortcutsStr = (() => {
+                try { return localStorage.getItem('shortcuts'); } catch { return null; }
+              })();
+
+              try {
+                localStorage.setItem('shortcuts', dbShortcutsStr);
+              } catch (e) {}
+
+              deletedIdsRef.current.clear();
+              shortcutsRef.current = sanitizedClean;
+              setShortcuts(sanitizedClean);
+
+              if (!layoutWillRemount && (dbShortcutsStr !== localShortcutsStr || dbShortcutsStr !== currentRefStr)) {
+                syncGridFromShortcutsRef.current(sanitizedClean);
               }
 
               // Background upgrade: query scrape-metadata to heal low-quality icons, caching checks to avoid reload spam
@@ -904,21 +947,36 @@ export default function App() {
 
   const [showRecycleBin, setShowRecycleBin] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('showRecycleBin') === 'true';
+      if (user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id)) {
+        return localStorage.getItem('showRecycleBin') === 'true';
+      }
+      return false;
     } catch (e) {
       return false;
     }
   });
+  const showRecycleBinRef = useRef<boolean>(showRecycleBin);
+  useEffect(() => {
+    showRecycleBinRef.current = showRecycleBin;
+  }, [showRecycleBin]);
+
   const [recycleBin, setRecycleBin] = useState<ShortcutItem[]>(() => {
     try {
-      const saved = localStorage.getItem('recycleBin');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
+      if (user?.id !== undefined && localStorage.getItem('cache_user_id') === String(user.id)) {
+        const saved = localStorage.getItem('recycleBin');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) return parsed;
+        }
       }
     } catch (e) {}
     return [];
   });
+  const recycleBinRef = useRef<ShortcutItem[]>(recycleBin);
+  useEffect(() => {
+    recycleBinRef.current = recycleBin;
+  }, [recycleBin]);
+  const recycleBinSaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const [isRecycleBinModalOpen, setIsRecycleBinModalOpen] = useState(false);
 
   // Terminal Widgets mounted into GridStack nodes via React Portals
@@ -947,7 +1005,7 @@ export default function App() {
     setIsSearchingIcons(true);
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch(`/api/search-icons?q=${encodeURIComponent(term)}`);
+        const res = await apiFetch(`/api/search-icons?q=${encodeURIComponent(term)}`);
         const data = await res.json();
         if (data && Array.isArray(data.icons)) {
           setSearchedIcons(data.icons);
@@ -976,7 +1034,7 @@ export default function App() {
         const searchEndpoint = hasTypedQuery
           ? `/api/search-icons?q=${encodeURIComponent(effectiveQuery)}`
           : `/api/search-icons?q=${encodeURIComponent(effectiveQuery)}&exact=1`;
-        fetch(searchEndpoint)
+        apiFetch(searchEndpoint)
           .then(r => r.json())
           .then(data => {
             if (data && Array.isArray(data.icons) && data.icons.length > 0) {
@@ -1039,16 +1097,18 @@ export default function App() {
 
   const [uploadingBg, setUploadingBg] = useState(false);
 
+  const backgroundsFetchedRef = useRef(false);
   useEffect(() => {
-    if (isSettingsOpen && backgrounds.length === 0) {
+    if (!backgroundsFetchedRef.current || (isSettingsOpen && backgrounds.length === 0)) {
+      backgroundsFetchedRef.current = true;
       apiFetch('/api/backgrounds')
         .then(res => {
-          if (res.headers.get('content-type')?.includes('application/json')) {
+          if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
             return res.json();
           }
           return [];
         })
-        .then(data => { 
+        .then(data => {
           if (Array.isArray(data)) setBackgrounds(data);
         })
         .catch(() => {});
@@ -1066,15 +1126,13 @@ export default function App() {
       localStorage.setItem('uiOpacity', String(uiOpacity));
       localStorage.setItem('uiBlur', String(uiBlur));
     } catch (e) {}
-    if (activeBackground) {
-      saveSettingsToDb({
-        active_background: activeBackground,
-        tint_color: tintColor,
-        tint_opacity: tintOpacity,
-        ui_opacity: uiOpacity,
-        ui_blur: uiBlur
-      });
-    }
+    saveSettingsToDb({
+      ...(activeBackground ? { active_background: activeBackground } : {}),
+      tint_color: tintColor,
+      tint_opacity: tintOpacity,
+      ui_opacity: uiOpacity,
+      ui_blur: uiBlur
+    });
   }, [activeBackground, tintColor, tintOpacity, uiOpacity, uiBlur, dataLoaded]);
 
   const isVideoBackground = Boolean(
@@ -1149,7 +1207,7 @@ export default function App() {
   const handleDeleteBg = async (id: string, url: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      await fetch(`/api/backgrounds/${id}`, { method: 'DELETE' });
+      await apiFetch(`/api/backgrounds/${id}`, { method: 'DELETE' });
       setBackgrounds(prev => prev.filter(b => b.id !== id));
       if (activeBackground === url) {
         changeBackground('none');
@@ -1208,7 +1266,7 @@ export default function App() {
     const timer = setTimeout(async () => {
       setIsSearching(true);
       try {
-        const res = await fetch(`/api/search?q=${encodeURIComponent(searchQuery)}`);
+        const res = await apiFetch(`/api/search?q=${encodeURIComponent(searchQuery)}`);
         const data = await res.json();
         setSearchResults(data.results || []);
       } catch (e) {
@@ -1403,11 +1461,48 @@ export default function App() {
       localStorage.setItem('recycleBin', JSON.stringify(recycleBin));
     } catch (e) {}
     if (!dataLoaded) return;
-    const timer = setTimeout(() => {
+    if (recycleBinSaveTimerRef.current) clearTimeout(recycleBinSaveTimerRef.current);
+    recycleBinSaveTimerRef.current = setTimeout(() => {
+      recycleBinSaveTimerRef.current = null;
       saveSettingsToDb({ recycle_bin_json: JSON.stringify(recycleBin) });
     }, 500);
-    return () => clearTimeout(timer);
+    return () => {
+      if (recycleBinSaveTimerRef.current) {
+        clearTimeout(recycleBinSaveTimerRef.current);
+        recycleBinSaveTimerRef.current = null;
+      }
+    };
   }, [recycleBin, dataLoaded]);
+
+  // Flush any pending debounced saves immediately before reload, tab close, or sign-out
+  useEffect(() => {
+    const flushPendingProfileSaves = async () => {
+      if (!allowSave.current) return;
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+        saveGridStateRef.current();
+      }
+      if (recycleBinSaveTimerRef.current) {
+        clearTimeout(recycleBinSaveTimerRef.current);
+        recycleBinSaveTimerRef.current = null;
+        await saveSettingsToDb({ recycle_bin_json: JSON.stringify(recycleBinRef.current) }, 1);
+      }
+    };
+
+    registerBeforeLogoutFlush(flushPendingProfileSaves);
+    const onPageHide = () => {
+      void flushPendingProfileSaves();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
+
+    return () => {
+      registerBeforeLogoutFlush(null);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
+    };
+  }, []);
 
   // Update layout size in local storage
   useEffect(() => {
@@ -1550,6 +1645,7 @@ export default function App() {
           if (i.children) registerAll(i.children);
         });
       };
+      itemRegistry.current.clear();
       registerAll(list);
       gridInstance.current.removeAll(true);
       terminalMountsRef.current.clear();
@@ -1799,7 +1895,7 @@ export default function App() {
 
             // Silent, instant exact-only catalog check (never fuzzy prefix matches like pleroma/plesk/plex for 'ple')
             if (found.url && found.type !== 'container' && brandKey.length >= 2 && !verifiedBrandCacheRef.current.has(brandKey)) {
-              fetch(`/api/search-icons?q=${encodeURIComponent(brandKey)}&exact=1`)
+              apiFetch(`/api/search-icons?q=${encodeURIComponent(brandKey)}&exact=1`)
                 .then(r => r.ok ? r.json() : null)
                 .then(data => {
                   const verified = (data && Array.isArray(data.icons)) ? data.icons.slice(0, 6) : [];
@@ -3522,10 +3618,12 @@ export default function App() {
                         const err = await res.json().catch(() => ({}));
                         throw new Error(err.error || 'Restore failed');
                       }
-                      setBackupMessage('Dashboard restored successfully! Reloading...');
+                      setBackupMessage('Dashboard restored successfully! Refreshing profile...');
                       setTimeout(() => {
-                        window.location.reload();
-                      }, 1000);
+                        if (typeof reloadProfile === 'function') {
+                          reloadProfile();
+                        }
+                      }, 600);
                     } catch (err: any) {
                       setBackupMessage('Restore error: ' + (err?.message || 'Invalid backup file'));
                     } finally {
