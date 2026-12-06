@@ -356,18 +356,22 @@ export default function App() {
     return 16;
   });
 
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const clearEarlyBodyBg = () => {
+    try {
+      const earlyStyle = document.getElementById('early-bg-style');
+      if (earlyStyle && earlyStyle.textContent) {
+        earlyStyle.textContent = '';
+      }
+    } catch (e) {}
+  };
+
   const changeBackground = (bgUrl: string) => {
     setActiveBackground(bgUrl);
     try {
       localStorage.setItem('activeBackground', bgUrl);
-      const earlyStyle = document.getElementById('early-bg-style');
-      if (bgUrl && bgUrl !== 'none' && !bgUrl.match(/\.(mp4|webm|ogg)$/i)) {
-        if (earlyStyle) {
-          earlyStyle.textContent = `body { background-image: url("${bgUrl}"); background-size: cover; background-position: center; background-repeat: no-repeat; }`;
-        }
-      } else {
-        if (earlyStyle) earlyStyle.textContent = '';
-      }
+      clearEarlyBodyBg();
     } catch (e) {}
   };
 
@@ -1073,6 +1077,53 @@ export default function App() {
     }
   }, [activeBackground, tintColor, tintOpacity, uiOpacity, uiBlur, dataLoaded]);
 
+  const isVideoBackground = Boolean(
+    activeBackground &&
+    activeBackground !== 'none' &&
+    (activeBackground.match(/\.(mp4|webm|ogg)$/i) || backgrounds.find(b => b.url === activeBackground)?.type === 'video')
+  );
+
+  useEffect(() => {
+    if (!activeBackground || activeBackground === 'none') {
+      clearEarlyBodyBg();
+    }
+  }, [activeBackground]);
+
+  useEffect(() => {
+    if (!isVideoBackground) return;
+    const videoEl = bgVideoRef.current;
+    if (!videoEl) return;
+
+    if (videoEl.getAttribute('data-loaded-src') !== activeBackground) {
+      videoEl.setAttribute('data-loaded-src', activeBackground);
+      videoEl.load();
+    }
+    if (!document.hidden) {
+      const playPromise = videoEl.play();
+      if (playPromise !== undefined) {
+        playPromise.catch(() => {});
+      }
+    }
+
+    const handleVisibilityChange = () => {
+      const el = bgVideoRef.current;
+      if (!el) return;
+      if (document.hidden) {
+        el.pause();
+      } else {
+        const p = el.play();
+        if (p !== undefined) {
+          p.catch(() => {});
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [activeBackground, isVideoBackground]);
+
   const handleUploadBg = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     const file = e.target.files[0];
@@ -1375,6 +1426,7 @@ export default function App() {
   const startDragTracking = () => {
     isDraggingRef.current = true;
     releasedOnBinRef.current = false;
+    document.body.classList.add('grid-is-dragging');
     if (dragSettleTimerRef.current) {
       clearTimeout(dragSettleTimerRef.current);
       dragSettleTimerRef.current = null;
@@ -1406,6 +1458,7 @@ export default function App() {
 
   const finishDragCycle = () => {
     document.body.classList.remove('container-is-dragging');
+    document.body.classList.remove('grid-is-dragging');
     if (!isDraggingRef.current) return;
 
     if (wasReleasedOverRecycleBin()) {
@@ -2746,17 +2799,17 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-neutral-950 font-sans text-neutral-100 selection:bg-blue-500/30 overflow-x-hidden relative">
+    <div className={`min-h-screen font-sans text-neutral-100 selection:bg-blue-500/30 overflow-x-hidden relative ${activeBackground && activeBackground !== 'none' ? '' : 'bg-neutral-950'}`}>
       <style>{`
         .dynamic-ui-bg {
           background-color: rgba(23, 23, 23, ${uiOpacity / 100}) !important;
-          backdrop-filter: blur(${uiBlur}px) !important;
-          -webkit-backdrop-filter: blur(${uiBlur}px) !important;
+          backdrop-filter: ${uiBlur > 0 ? `blur(${uiBlur}px)` : 'none'} !important;
+          -webkit-backdrop-filter: ${uiBlur > 0 ? `blur(${uiBlur}px)` : 'none'} !important;
         }
         .dynamic-header-bg {
           background-color: rgba(0, 0, 0, ${(uiOpacity / 100) * 0.3}) !important;
-          backdrop-filter: blur(${uiBlur}px) !important;
-          -webkit-backdrop-filter: blur(${uiBlur}px) !important;
+          backdrop-filter: ${uiBlur > 0 ? `blur(${uiBlur}px)` : 'none'} !important;
+          -webkit-backdrop-filter: ${uiBlur > 0 ? `blur(${uiBlur}px)` : 'none'} !important;
         }
         .grid-stack-item.ui-draggable-dragging, .grid-stack-item.grid-stack-item-dragging {
           z-index: 99999 !important;
@@ -2766,45 +2819,45 @@ export default function App() {
         }
       `}</style>
 
-      {/* Background Media */}
+      {/* Hardware-Accelerated Fixed Viewport Background Stage */}
       {activeBackground && activeBackground !== 'none' && (
-        <div key={activeBackground} className="absolute inset-0 z-0 pointer-events-none">
-          {activeBackground.match(/\.(mp4|webm|ogg)$/i) || backgrounds.find(b => b.url === activeBackground)?.type === 'video' ? (
-            <video 
-              key={activeBackground}
+        <div className="gpu-bg-stage">
+          {isVideoBackground ? (
+            <video
+              ref={bgVideoRef}
               src={activeBackground}
-              autoPlay 
-              loop 
-              muted 
-              playsInline 
-              className="w-full h-full object-cover"
-              ref={(el) => {
-                if (el && el.getAttribute('data-current-src') !== activeBackground) {
-                  el.setAttribute('data-current-src', activeBackground);
-                  el.load();
-                  const playPromise = el.play();
-                  if (playPromise !== undefined) {
-                    playPromise.catch(() => {});
-                  }
-                }
-              }}
+              autoPlay
+              loop
+              muted
+              playsInline
+              preload="auto"
+              disablePictureInPicture
+              disableRemotePlayback
+              onLoadedData={clearEarlyBodyBg}
+              className="gpu-bg-media select-none"
             />
           ) : (
-            <div className="w-full h-full bg-cover bg-center" style={{ backgroundImage: `url("${activeBackground}")` }} />
+            <img
+              src={activeBackground}
+              alt=""
+              decoding="async"
+              fetchPriority="high"
+              draggable={false}
+              onLoad={clearEarlyBodyBg}
+              className="gpu-bg-media select-none"
+            />
+          )}
+          {tintOpacity > 0 && (
+            <div
+              className="gpu-bg-tint"
+              style={{
+                backgroundColor: tintColor,
+                opacity: tintOpacity / 100
+              }}
+            />
           )}
         </div>
       )}
-      {/* Tint Overlay */}
-      <div 
-        className="absolute inset-0 z-0 pointer-events-none" 
-        style={{ 
-          backgroundColor: tintColor, 
-          opacity: tintOpacity / 100,
-          display: activeBackground && activeBackground !== 'none' ? 'block' : 'none' 
-        }} 
-      />
-      {/* Dynamic Main BG */}
-      <div className={`absolute inset-0 z-[-1] ${activeBackground && activeBackground !== 'none' ? '' : 'bg-neutral-950'}`} />
 
       {/* Live Save Status Indicator */}
       <div className="fixed top-4 right-4 z-40 pointer-events-none transition-all duration-300">
@@ -3196,10 +3249,18 @@ export default function App() {
                     <div 
                       key={preset.id}
                       onClick={() => changeBackground(preset.url)}
-                      className={`aspect-video rounded-lg cursor-pointer overflow-hidden relative group border-2 ${activeBackground === preset.url ? 'border-emerald-500' : 'border-transparent hover:border-neutral-700'}`}
+                      className={`aspect-video rounded-lg cursor-pointer overflow-hidden relative group border-2 bg-neutral-950 ${activeBackground === preset.url ? 'border-emerald-500' : 'border-transparent hover:border-neutral-700'}`}
                       title={preset.name}
                     >
-                      <img src={preset.url} alt={preset.name} className="w-full h-full object-cover pointer-events-none" />
+                      {isSettingsOpen && (
+                        <img
+                          src={preset.url}
+                          alt={preset.name}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover pointer-events-none"
+                        />
+                      )}
                       <div className="absolute inset-0 bg-black/25 group-hover:bg-black/10 transition-colors" />
                       <div className="absolute bottom-1 left-1 bg-black/70 rounded px-1.5 py-0.5 backdrop-blur-sm pointer-events-none">
                         <span className="text-[10px] font-medium text-neutral-200 tracking-tight leading-none block">{preset.name}</span>
@@ -3210,12 +3271,27 @@ export default function App() {
                     <div 
                       key={bg.id}
                       onClick={() => changeBackground(bg.url)}
-                      className={`aspect-video rounded-lg cursor-pointer overflow-hidden relative group border-2 ${activeBackground === bg.url ? 'border-emerald-500' : 'border-transparent hover:border-neutral-700'}`}
+                      className={`aspect-video rounded-lg cursor-pointer overflow-hidden relative group border-2 bg-neutral-950 ${activeBackground === bg.url ? 'border-emerald-500' : 'border-transparent hover:border-neutral-700'}`}
                     >
-                      {bg.type === 'video' ? (
-                        <video src={bg.url} className="w-full h-full object-cover pointer-events-none" />
-                      ) : (
-                        <img src={bg.url} className="w-full h-full object-cover pointer-events-none" />
+                      {isSettingsOpen && (
+                        bg.type === 'video' ? (
+                          <video
+                            src={`${bg.url}#t=0.1`}
+                            preload="metadata"
+                            muted
+                            playsInline
+                            disablePictureInPicture
+                            className="w-full h-full object-cover pointer-events-none"
+                          />
+                        ) : (
+                          <img
+                            src={bg.url}
+                            alt=""
+                            loading="lazy"
+                            decoding="async"
+                            className="w-full h-full object-cover pointer-events-none"
+                          />
+                        )
                       )}
                       <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                         <button onClick={(e) => handleDeleteBg(bg.id, bg.url, e)} className="p-1.5 bg-red-500/80 hover:bg-red-500 text-white rounded-md transition-colors">

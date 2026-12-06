@@ -18,19 +18,39 @@ const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const JWT_SECRET = process.env.JWT_SECRET || "super_secret_jwt_key_12345";
 
-app.use(compression());
-app.use(express.json({ limit: '250mb' }));
-app.use(express.urlencoded({ limit: '250mb', extended: true }));
-app.use(cookieParser());
-app.use(express.static(path.join(process.cwd(), "public"), {
-  maxAge: '1d',
-  etag: true,
-}));
-
 const UPLOADS_DIR = path.join(process.cwd(), "uploads");
 if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
+
+// Serve immutable UUID-named background images & videos BEFORE compression() for zero-copy HTTP 206 byte-range streaming
+app.use("/uploads", express.static(UPLOADS_DIR, {
+  maxAge: '365d',
+  immutable: true,
+  etag: true,
+  lastModified: true,
+  acceptRanges: true,
+  setHeaders: (res) => {
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  }
+}));
+
+app.use(compression({
+  filter: (req, res) => {
+    if (req.path.startsWith('/uploads/') || req.path.startsWith('/backgrounds/')) {
+      return false;
+    }
+    return compression.filter(req, res);
+  }
+}));
+app.use(express.json({ limit: '250mb' }));
+app.use(express.urlencoded({ limit: '250mb', extended: true }));
+app.use(cookieParser());
+app.use(express.static(path.join(process.cwd(), "public"), {
+  maxAge: '7d',
+  etag: true,
+  acceptRanges: true,
+}));
 
 // Load verified icon catalogs for Simple Icons, Dashboard Icons, Homarr Labs, and Selfh.st
 const dashIconsPath = path.join(process.cwd(), "src/data/dashboard-icons-list.json");
@@ -358,15 +378,6 @@ const storage = multer.diskStorage({
   },
 });
 const upload = multer({ storage, limits: { fileSize: 250 * 1024 * 1024 } });
-
-app.use("/uploads", express.static(UPLOADS_DIR, {
-  maxAge: '7d',
-  etag: true,
-  lastModified: true,
-  setHeaders: (res) => {
-    res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
-  }
-}));
 
 // Auth Middleware
 async function requireAuth(req: any, res: any, next: any) {

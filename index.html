@@ -27,9 +27,17 @@
         try {
           var bg = localStorage.getItem('activeBackground');
           if (bg && bg !== 'none' && !bg.match(/\.(mp4|webm|ogg)$/i)) {
+            var link = document.createElement('link');
+            link.id = 'early-bg-preload';
+            link.rel = 'preload';
+            link.as = 'image';
+            link.setAttribute('fetchpriority', 'high');
+            link.href = bg;
+            document.head.appendChild(link);
+
             var s = document.createElement('style');
             s.id = 'early-bg-style';
-            s.textContent = 'body { background-image: url("' + bg + '"); background-size: cover; background-position: center; background-repeat: no-repeat; }';
+            s.textContent = 'body { background-image: url("' + bg + '"); background-size: cover; background-position: center; background-repeat: no-repeat; background-attachment: fixed; }';
             document.head.appendChild(s);
           }
         } catch(e) {}
