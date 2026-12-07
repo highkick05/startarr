@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { GridStack } from 'gridstack';
 import 'gridstack/dist/gridstack.min.css';
-import { Plus, X, Link2, Loader2, LayoutGrid, Search, Globe, Settings, Trash2, Image as ImageIcon, Video as VideoIcon, Upload, Trash, LogOut, User, ArrowRight, Sparkles, Check, RefreshCw, Terminal as TerminalIcon, Sliders, Download, FileUp, AlertCircle, HardDrive } from 'lucide-react';
+import { Plus, X, Link2, Loader2, LayoutGrid, Search, Globe, Settings, ChevronLeft, Trash2, Image as ImageIcon, Video as VideoIcon, Upload, Trash, LogOut, User, ArrowRight, Sparkles, Check, RefreshCw, Terminal as TerminalIcon, Sliders, Download, FileUp, AlertCircle, HardDrive } from 'lucide-react';
 import { ShortcutItem } from './types';
 import { AuthContext, getAuthToken, registerBeforeLogoutFlush } from './Auth.tsx';
 import { StartarrLogo } from './components/StartarrLogo';
@@ -1280,22 +1280,12 @@ export default function App() {
   }, [searchQuery, filteredApps.length]);
 
 
-  // Track mouse position to reveal bottom bar and right edge settings
+  // Track mouse position to reveal bottom bar
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
       const threshold = 120; // Show when within 120px of bottom
       const nearBottom = (window.innerHeight - e.clientY) <= threshold;
       setIsMouseNearBottom(nearBottom);
-
-      // Slide out settings when dragging or moving mouse to far right of screen
-      const rightThreshold = 25; // within 25px of right edge
-      const nearRight = (window.innerWidth - e.clientX) <= rightThreshold;
-      if (nearRight) {
-        const isDragging = document.querySelector('.grid-stack-item-dragging, .ui-draggable-dragging');
-        if (!isDragging) {
-          setIsSettingsOpen(true);
-        }
-      }
     };
 
     window.addEventListener('mousemove', handleMouseMove);
@@ -2978,16 +2968,20 @@ export default function App() {
         )}
       </div>
 
-      {/* Right Edge Trigger Sensor for sliding out Settings on drag/hover */}
-      <div 
-        className="fixed top-0 right-0 w-3 h-full z-30 pointer-events-auto"
-        onMouseEnter={() => {
-          const isDragging = document.querySelector('.grid-stack-item-dragging, .ui-draggable-dragging');
-          if (!isDragging) {
-            setIsSettingsOpen(true);
-          }
-        }}
-      />
+      {/* Middle-Right Clickable Settings Side Tab */}
+      <button
+        id="settings-side-tab"
+        type="button"
+        onClick={() => setIsSettingsOpen(true)}
+        title="Open Settings"
+        aria-label="Open Settings"
+        className={`fixed right-0 top-1/2 -translate-y-1/2 z-40 dynamic-ui-bg border border-r-0 border-neutral-700/70 hover:border-neutral-500/90 rounded-l-xl py-3.5 pl-2 pr-1.5 shadow-2xl flex flex-col items-center justify-center gap-1.5 text-neutral-400 hover:text-white transition-all duration-200 cursor-pointer group ${
+          isSettingsOpen ? 'translate-x-full opacity-0 pointer-events-none' : 'translate-x-0 opacity-85 hover:opacity-100 hover:pr-2.5'
+        }`}
+      >
+        <ChevronLeft size={14} className="text-neutral-400 group-hover:text-white group-hover:-translate-x-0.5 transition-transform duration-200" />
+        <Settings size={15} className="text-neutral-400 group-hover:text-white group-hover:rotate-45 transition-transform duration-300" />
+      </button>
 
       {/* Main Content */}
       <main className="w-full mx-auto px-4 sm:px-6 lg:px-8 pt-0 pb-28 min-h-screen relative z-10">
