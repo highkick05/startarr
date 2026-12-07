@@ -2562,166 +2562,97 @@ export default function App() {
     updateShortcutDynamically(id, { widgetConfig: newConfig });
   };
 
-  const autoArrangeDashboard = () => {
-    if (!gridInstance.current) return;
-    const grid = gridInstance.current;
-    const cols = currentCols.current;
-    const allRootNodes = (grid.engine?.nodes || []).slice();
-    if (allRootNodes.length === 0) return;
+  const packShortcutsForLayout = (sourceItems: ShortcutItem[], targetSize: LayoutSize): ShortcutItem[] => {
+    if (!Array.isArray(sourceItems) || sourceItems.length === 0) return [];
+    const cols = getColumns(targetSize);
+    const extra = targetSize === 'small' ? 4 : targetSize === 'large' ? 3 : 4;
 
-    // Filter to only nodes that are currently in the DOM
-    const rootNodes = allRootNodes.filter(node => node && node.el && document.body.contains(node.el));
-    if (rootNodes.length === 0) return;
-
-    // Sort nodes primarily by visual order (top-to-bottom, then left-to-right)
-    rootNodes.sort((a, b) => {
+    const visualSort = (a: ShortcutItem, b: ShortcutItem) => {
       const aY = a.y !== undefined ? a.y : 0;
       const bY = b.y !== undefined ? b.y : 0;
       const aX = a.x !== undefined ? a.x : 0;
       const bX = b.x !== undefined ? b.x : 0;
       if (Math.abs(aY - bY) > 2) return aY - bY;
       return aX - bX;
-    });
+    };
 
-    const itemsToPack: {
-      node: any;
-      el: HTMLElement;
-      id: string;
-      itemType: string;
-      w: number;
-      h: number;
-    }[] = [];
+    const sortedRoot = [...sourceItems].filter(Boolean).sort(visualSort);
 
-    // Height padding according to STRICT user rule 1:
-    const extra = layoutSize === 'small' ? 4 : layoutSize === 'large' ? 3 : 4;
-
-    for (const node of rootNodes) {
-      const el = node.el;
-      const id = node.id || el?.getAttribute('gs-id');
-      const registered = (id ? itemRegistry.current.get(String(id)) : null) || shortcutsRef.current.find(s => String(s.id) === String(id));
-      const itemType = registered?.type || (node.subGrid ? 'container' : 'app');
+    const prepared = sortedRoot.map(item => {
+      const itemType = item.type || (item.children ? 'container' : 'app');
 
       if (itemType === 'category') {
-        itemsToPack.push({
-          node,
-          el,
-          id,
+        return {
+          item: { ...item },
           itemType,
           w: cols,
-          h: layoutSize === 'small' ? 3 : 4
-        });
-        continue;
+          h: targetSize === 'small' ? 3 : 4
+        };
       }
 
-      if (itemType === 'container' && node.subGrid) {
-        const subGrid = node.subGrid;
-        const allChildNodes = (subGrid.engine?.nodes || []).slice();
-        const childNodes = allChildNodes.filter(cn => cn && cn.el && document.body.contains(cn.el));
-        const childCount = childNodes.length;
+      if (itemType === 'container') {
+        const sortedChildren = Array.isArray(item.children)
+          ? [...item.children].filter(Boolean).sort(visualSort)
+          : [];
+        const childCount = sortedChildren.length;
+        const rowsNeeded = Math.max(1, Math.ceil(childCount / cols));
+        const targetW = childCount === 0
+          ? 1
+          : Math.max(1, Math.min(cols, Math.ceil(childCount / rowsNeeded)));
 
-        // Determine optimal container width 'targetW':
-        let targetW: number;
-        if (childCount === 0) {
-          targetW = Math.min(2, cols);
-        } else if (childCount <= cols) {
-          // Can fit in a single clean row
-          targetW = Math.max(2, Math.min(childCount, cols));
-        } else {
-          // Wraps across multiple rows: choose an appealing divisor
-          if (childCount >= 6 && cols >= 4 && childCount % 4 === 0) {
-            targetW = 4;
-          } else if (childCount >= 6 && cols >= 3 && childCount % 3 === 0) {
-            targetW = 3;
-          } else {
-            targetW = cols;
-          }
-        }
-        targetW = Math.max(1, Math.min(targetW, cols));
+        const packedChildren: ShortcutItem[] = sortedChildren.map((child, idx) => ({
+          ...child,
+          x: idx % targetW,
+          y: Math.floor(idx / targetW) * 8,
+          w: 1,
+          h: 8
+        }));
 
-        // Update subgrid column count
-        subGrid.column(targetW, 'list');
+        const totalRows = childCount > 0 ? Math.ceil(childCount / targetW) : 1;
+        const requiredH = totalRows * 8 + extra;
 
-        // Order children visually
-        childNodes.sort((a, b) => {
-          const aY = a.y !== undefined ? a.y : 0;
-          const bY = b.y !== undefined ? b.y : 0;
-          const aX = a.x !== undefined ? a.x : 0;
-          const bX = b.x !== undefined ? b.x : 0;
-          if (Math.abs(aY - bY) > 2) return aY - bY;
-          return aX - bX;
-        });
-
-        // Batch update children inside subgrid
-        if (typeof (subGrid as any).batchUpdate === 'function') {
-          (subGrid as any).batchUpdate();
-        }
-        childNodes.forEach((childNode, idx) => {
-          const cx = idx % targetW;
-          const cy = Math.floor(idx / targetW) * 8; // Snap to 8-unit vertical scale
-          subGrid.update(childNode.el, { x: cx, y: cy, w: 1, h: 8 });
-        });
-        if (typeof (subGrid as any).commit === 'function') {
-          (subGrid as any).commit();
-        }
-
-        // Calculate required container height adhering to Rule 1 formula
-        const totalRows = Math.ceil(childCount / targetW) || 1;
-        const maxBottom = totalRows * 8;
-        const requiredH = maxBottom + extra;
-
-        itemsToPack.push({
-          node,
-          el,
-          id,
+        return {
+          item: {
+            ...item,
+            children: packedChildren.length > 0 ? packedChildren : undefined
+          },
           itemType,
           w: targetW,
           h: requiredH
-        });
-        continue;
+        };
       }
 
-      if (itemType === 'widget' || registered?.widgetType === 'terminal') {
-        const defaultW = layoutSize === 'small' ? 8 : layoutSize === 'large' ? 5 : 6;
-        const widgetW = Math.max(1, Math.min(node.w || defaultW, cols));
-        const widgetH = Math.max(12, node.h || 24);
-        itemsToPack.push({
-          node,
-          el,
-          id,
-          itemType,
+      if (itemType === 'widget' || item.widgetType === 'terminal') {
+        const defaultW = targetSize === 'small' ? 8 : targetSize === 'large' ? 5 : 6;
+        const widgetW = Math.max(3, Math.min(item.w || defaultW, cols));
+        const widgetH = Math.max(12, item.h || 24);
+        return {
+          item: { ...item },
+          itemType: 'widget',
           w: widgetW,
           h: widgetH
-        });
-        continue;
+        };
       }
 
-      // Default standalone app on root grid
-      itemsToPack.push({
-        node,
-        el,
-        id,
-        itemType,
+      return {
+        item: { ...item },
+        itemType: 'app',
         w: 1,
         h: 8
-      });
-    }
+      };
+    });
 
-    // 2D Bin Packing onto root grid with 'cols' columns
     const gridOccupied: boolean[][] = [];
-
     const isCellOccupied = (x: number, y: number): boolean => {
       if (x < 0 || x >= cols || y < 0) return true;
-      if (!gridOccupied[y]) return false;
-      return !!gridOccupied[y][x];
+      return !!(gridOccupied[y] && gridOccupied[y][x]);
     };
 
     const canPlace = (x: number, y: number, w: number, h: number): boolean => {
       if (x + w > cols) return false;
       for (let r = 0; r < h; r++) {
         for (let c = 0; c < w; c++) {
-          if (isCellOccupied(x + c, y + r)) {
-            return false;
-          }
+          if (isCellOccupied(x + c, y + r)) return false;
         }
       }
       return true;
@@ -2730,73 +2661,114 @@ export default function App() {
     const markOccupied = (x: number, y: number, w: number, h: number) => {
       for (let r = 0; r < h; r++) {
         const row = y + r;
-        if (!gridOccupied[row]) {
-          gridOccupied[row] = [];
-        }
+        if (!gridOccupied[row]) gridOccupied[row] = [];
         for (let c = 0; c < w; c++) {
           gridOccupied[row][x + c] = true;
         }
       }
     };
 
-    const plannedPlacements: { el: HTMLElement; x: number; y: number; w: number; h: number }[] = [];
+    let minSectionY = 0;
+    const packedResult: ShortcutItem[] = [];
 
-    for (const item of itemsToPack) {
-      const itemW = Math.min(item.w, cols);
-      const itemH = item.h;
+    for (const entry of prepared) {
+      const itemW = Math.min(entry.w, cols);
+      const itemH = entry.h;
 
-      let placed = false;
-      for (let y = 0; !placed && y < 10000; y++) {
-        if (item.itemType === 'category') {
-          // Category header spans full width
-          let rowFree = true;
-          for (let c = 0; c < cols; c++) {
-            if (isCellOccupied(c, y)) {
-              rowFree = false;
-              break;
-            }
-          }
-          if (rowFree && canPlace(0, y, cols, itemH)) {
+      for (let y = minSectionY; y < 10000; y++) {
+        if (entry.itemType === 'category') {
+          if (canPlace(0, y, cols, itemH)) {
             markOccupied(0, y, cols, itemH);
-            plannedPlacements.push({ el: item.el, x: 0, y, w: cols, h: itemH });
-            placed = true;
+            minSectionY = y + itemH;
+            packedResult.push({
+              ...entry.item,
+              x: 0,
+              y,
+              w: cols,
+              h: itemH
+            });
             break;
           }
           continue;
         }
 
+        let placed = false;
         for (let x = 0; x <= cols - itemW; x++) {
           if (canPlace(x, y, itemW, itemH)) {
             markOccupied(x, y, itemW, itemH);
-            plannedPlacements.push({ el: item.el, x, y, w: itemW, h: itemH });
+            packedResult.push({
+              ...entry.item,
+              x,
+              y,
+              w: itemW,
+              h: itemH
+            });
             placed = true;
             break;
           }
         }
+        if (placed) break;
       }
     }
 
-    // Apply placements with batchUpdate
-    if (typeof (grid as any).batchUpdate === 'function') {
-      (grid as any).batchUpdate();
-    }
-    plannedPlacements.forEach(({ el, x, y, w, h }) => {
-      grid.update(el, { x, y, w, h, minW: 1, minH: h });
-    });
-    if (typeof (grid as any).commit === 'function') {
-      (grid as any).commit();
-    }
+    return packedResult;
+  };
 
-    // Re-trigger updateMinSize on all subgrids
-    rootNodes.forEach(node => {
-      if (node.subGrid && typeof (node.subGrid as any).updateMinSize === 'function') {
-        (node.subGrid as any).updateMinSize();
-      }
-    });
-
-    setTimeout(() => {
+  const handleSelectLayoutSize = (targetSize: LayoutSize) => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    if (gridInstance.current && allowSave.current && !isInitializing.current) {
       saveGridState();
-    }, 150);
+    }
+
+    const packed = packShortcutsForLayout(shortcutsRef.current, targetSize);
+
+    const cleanForStorage = (list: ShortcutItem[]): ShortcutItem[] =>
+      list.map(item => {
+        const { isLoading, ...rest } = item;
+        if (rest.children) {
+          return { ...rest, children: cleanForStorage(rest.children) };
+        }
+        return rest as ShortcutItem;
+      });
+
+    const cleanPacked = cleanForStorage(packed);
+
+    const syncRegistry = (arr: ShortcutItem[]) => {
+      arr.forEach(i => {
+        itemRegistry.current.set(String(i.id), { ...i, id: String(i.id) });
+        if (i.children) syncRegistry(i.children);
+      });
+    };
+    syncRegistry(packed);
+
+    shortcutsRef.current = packed;
+    setShortcuts(packed);
+
+    try {
+      localStorage.setItem('layoutSize', targetSize);
+      localStorage.setItem('shortcuts', JSON.stringify(cleanPacked));
+    } catch (e) {}
+
+    if (dataLoaded) {
+      saveSettingsToDb({
+        layout_size: targetSize,
+        shortcuts_json: JSON.stringify(cleanPacked)
+      });
+    }
+
+    if (targetSize !== layoutSize) {
+      layoutSizeRef.current = targetSize;
+      setLayoutSize(targetSize);
+    } else {
+      syncGridFromShortcutsRef.current(packed);
+    }
+  };
+
+  const autoArrangeDashboard = () => {
+    handleSelectLayoutSize(layoutSize);
   };
 
   autoArrangeDashboardRef.current = autoArrangeDashboard;
@@ -3434,14 +3406,14 @@ export default function App() {
                {(['small', 'medium', 'large'] as LayoutSize[]).map(size => (
                  <button 
                    key={size}
-                   onClick={() => setLayoutSize(size)}
-                   className={`py-3 rounded-xl border ${layoutSize === size ? 'bg-blue-500/20 border-blue-500 text-blue-400' : 'bg-neutral-800/50 border-neutral-700 text-neutral-300 hover:bg-neutral-800'} capitalize font-medium transition-colors`}
+                   onClick={() => handleSelectLayoutSize(size)}
+                   className={`py-3 rounded-xl border ${layoutSize === size ? 'bg-blue-500/20 border-blue-500 text-blue-400' : 'bg-neutral-800/50 border-neutral-700 text-neutral-300 hover:bg-neutral-800'} capitalize font-medium transition-colors cursor-pointer`}
                  >
                    {size}
                  </button>
                ))}
             </div>
-            <p className="text-xs text-neutral-500 mt-3">Changes the density and size of application icons.</p>
+            <p className="text-xs text-neutral-500 mt-3">Changes icon density and auto-organises containers to consolidate space.</p>
           </section>
 
           {/* Categories & Containers */}
